@@ -63,6 +63,22 @@ export default defineConfig({
       },
     },
   },
+  preview: {
+    // `npm run preview` serves the built `dist/` and needs the same port,
+    // host rules and /api proxy as the dev server: the tunnel (and therefore
+    // MINI_APP_URL) points at this one port, and switching between dev and
+    // preview must not move it or drop the backend proxy.
+    port: 5180,
+    strictPort: true,
+    host: true,
+    allowedHosts: true,
+    proxy: {
+      "/api": {
+        target: process.env.VITE_API_PROXY_TARGET || "http://127.0.0.1:8000",
+        changeOrigin: true,
+      },
+    },
+  },
   build: {
     outDir: "dist",
     sourcemap: true,

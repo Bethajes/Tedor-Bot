@@ -7,6 +7,7 @@ the archive can be replaced (S3, R2, …) by swapping the implementation only.
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -122,6 +123,23 @@ def _tag(value: str) -> str:
     return cleaned or "NA"
 
 
+def _escape(value: Any) -> str:
+    """Escape a value interpolated into an archive message.
+
+    The records below are sent with ``parse_mode=HTML`` so the fixed labels
+    keep their emphasis, but they interpolate raw tutor and parent input. A
+    bio containing ``&`` or ``<`` makes Telegram reject the whole message with
+    ``BadRequest``, which the retry loop treats as retryable — so the archive
+    record is lost for any tutor whose text happens to contain those
+    characters. Only the interpolated values are escaped; the labels are
+    literal markup.
+    """
+    text = str("" if value is None else value)
+    if not text:
+        return "—"
+    return html.escape(text, quote=False)
+
+
 def record_hashtags(tutor: Tutor) -> str:
     """``#TDRxxxxxx #Subject #Country #Mode #Status`` (Requirement 4.5)."""
     subjects = tutor.subjects or []
@@ -147,21 +165,21 @@ def format_tutor_record(tutor: Tutor) -> str:
         "🎓 NEW TUTOR APPLICATION",
         record_hashtags(tutor),
         "",
-        f"TDR ID: {tutor.public_tutor_id}",
-        f"Full name: {tutor.name}",
-        f"Display name: {tutor.display_name}",
-        f"Phone: {tutor.phone}",
-        f"Email: {tutor.email}",
-        f"Country: {tutor.country}",
-        f"City: {tutor.city}",
-        f"Status: {tutor.status}",
-        f"Teaching mode: {tutor.teaching_mode}",
+        f"TDR ID: {_escape(tutor.public_tutor_id)}",
+        f"Full name: {_escape(tutor.name)}",
+        f"Display name: {_escape(tutor.display_name)}",
+        f"Phone: {_escape(tutor.phone)}",
+        f"Email: {_escape(tutor.email)}",
+        f"Country: {_escape(tutor.country)}",
+        f"City: {_escape(tutor.city)}",
+        f"Status: {_escape(tutor.status)}",
+        f"Teaching mode: {_escape(tutor.teaching_mode)}",
         f"Experience: {tutor.experience_years} year(s)",
-        f"Timezone: {tutor.timezone}",
+        f"Timezone: {_escape(tutor.timezone)}",
         "",
-        f"Subjects: {', '.join(tutor.subject_list) or '—'}",
-        f"Levels: {', '.join(tutor.level_list) or '—'}",
-        f"Languages: {', '.join(tutor.language_list) or '—'}",
+        f"Subjects: {_escape(', '.join(tutor.subject_list))}",
+        f"Levels: {_escape(', '.join(tutor.level_list))}",
+        f"Languages: {_escape(', '.join(tutor.language_list))}",
         "",
         f"Primary rate ({currency.value}): "
         f"{format_rate(primary_rate, currency)}",
@@ -172,8 +190,8 @@ def format_tutor_record(tutor: Tutor) -> str:
 
     for index, record in enumerate(tutor.education or [], start=1):
         lines.append(
-            f"Education {index}: {record.degree} — {record.field}, "
-            f"{record.institution}"
+            f"Education {index}: {_escape(record.degree)} — {_escape(record.field)}, "
+            f"{_escape(record.institution)}"
             + (f" ({record.graduation_year})" if record.graduation_year else "")
         )
     if not tutor.education:
@@ -182,13 +200,13 @@ def format_tutor_record(tutor: Tutor) -> str:
     if tutor.availability:
         for slot in tutor.availability:
             lines.append(
-                f"Availability: {slot.day} {slot.start_time}-{slot.end_time} "
-                f"({slot.timezone})"
+                f"Availability: {_escape(slot.day)} {slot.start_time}-{slot.end_time} "
+                f"({_escape(slot.timezone)})"
             )
     else:
         lines.append("Availability: —")
 
-    lines += ["", f"Bio: {tutor.bio or '—'}"]
+    lines += ["", f"Bio: {_escape(tutor.bio)}"]
     return "\n".join(lines)
 
 
@@ -211,11 +229,11 @@ def format_ticket_record(ticket: SupportTicket) -> str:
     return (
         "🛠 SUPPORT TICKET\n"
         f"{tags}\n\n"
-        f"Ticket: {ticket.public_ticket_id}\n"
-        f"Category: {ticket.category}\n"
-        f"From: {ticket.username or ticket.telegram_user_fullname or 'unknown'}\n"
-        f"Status: {ticket.status}\n\n"
-        f"{ticket.message}"
+        f"Ticket: {_escape(ticket.public_ticket_id)}\n"
+        f"Category: {_escape(ticket.category)}\n"
+        f"From: {_escape(ticket.username or ticket.telegram_user_fullname)}\n"
+        f"Status: {_escape(ticket.status)}\n\n"
+        f"{_escape(ticket.message)}"
     )
 
 
@@ -431,9 +449,9 @@ class TelegramStorageService(AbstractStorageService):
                 return StorageResult(success=False, error="tutor not found")
             text = (
                 f"🔄 STATUS UPDATE {record_hashtags(tutor)}\n"
-                f"TDR ID: {tutor.public_tutor_id}\n"
-                f"New status: {tutor.status}\n"
-                f"Display name: {tutor.display_name}\n"
+                f"TDR ID: {_escape(tutor.public_tutor_id)}\n"
+                f"New status: {_escape(tutor.status)}\n"
+                f"Display name: {_escape(tutor.display_name)}\n"
                 f"Updated: {tutor.updated_at:%Y-%m-%d %H:%M UTC}"
             )
         try:

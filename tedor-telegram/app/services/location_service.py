@@ -847,7 +847,14 @@ def proximity(
                     reason=_distance_reason(band, distance, label),
                 )
             else:
-                band = affinity(job_location, [candidate])
+                # Both sides are already resolved to keys above. Re-deriving
+                # the job's key through ``affinity`` would run ``str()`` on the
+                # value, turning a Location row into its repr, so the ladder
+                # would see an unrecognised place on both sides and report
+                # UNKNOWN for every pair.
+                band = _affinity_for_keys(job_key, area_key) if job_key and area_key else affinity(
+                    getattr(job_location, "normalized_name", job_location), [candidate]
+                )
                 result = Proximity(
                     band=band,
                     score=AFFINITY_SCORE[band],

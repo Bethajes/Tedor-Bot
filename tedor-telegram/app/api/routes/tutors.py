@@ -270,7 +270,7 @@ def _download_telegram_file(file_id: str) -> tuple[bytes, str] | None:
         try:
             handle = await bot.get_file(file_id)
             buffer = io.BytesIO()
-            await handle.download_to_drive(custom_path=buffer)
+            await handle.download_to_memory(buffer)
             return buffer.getvalue(), "image/jpeg"
         except Exception:
             logger.error("Telegram photo download failed")

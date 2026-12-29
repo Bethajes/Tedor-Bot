@@ -288,7 +288,7 @@ class JobProfile:
     def is_stem_job(self) -> bool:
         """A mathematical or science subject at an advanced grade."""
         stem = {"MATH", "SCIENCE", "PHYSICS", "CHEMISTRY"}
-        return bool(self.subjects) and bool(self.subjects[0] in stem) and self.is_upper_grade
+        return bool(set(self.subjects) & stem) and self.is_upper_grade
 
     @property
     def is_upper_grade(self) -> bool:
@@ -703,7 +703,7 @@ def score_english(tutor: Tutor, profile: JobProfile, weight: float) -> Criterion
     # Linear from "half the required bar scores zero" to "the bar plus one is
     # full marks", clamped — so a tutor well above the bar is not rewarded
     # twice.
-    raw = (level - required * 0.5) / max(1.0, required)
+    raw = (level - required * 0.5) / (required * 0.5 + 1.0)
     score = min(ENGLISH_MAX_CONTRIBUTION, max(0.0, raw))
 
     result = CriterionResult(criterion="english", score=score, weight=weight)
@@ -1184,14 +1184,18 @@ class MatchingService:
         cutoff = settings.match_notification_threshold if threshold is None else threshold
         strong: list[tuple[JobPost, MatchResult]] = []
 
-        for post in jobs:
-            if not post.is_open:
-                continue
-            profile = job_profile(post)
-            result = self.score_tutor(tutor, profile)
-            if result.percentage >= cutoff:
-                result.rank = 0
-                strong.append((post, result))
+        # The session context is what lets the location scorer resolve each
+        # job's canonical Location row; without it every job falls back to
+        # free text. ``session`` was otherwise unused here.
+        with _using_session(session):
+            for post in jobs:
+                if not post.is_open:
+                    continue
+                profile = job_profile(post)
+                result = self.score_tutor(tutor, profile)
+                if result.percentage >= cutoff:
+                    result.rank = 0
+                    strong.append((post, result))
 
         strong.sort(key=lambda pair: (-pair[1].score, pair[0].public_post_id))
         return strong

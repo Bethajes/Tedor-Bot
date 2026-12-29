@@ -59,6 +59,9 @@ from app.services.tutor_service import (
 # Maximum upload size: 20 MB (Requirements 5.2, 9.7)
 _MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
+#: Read granularity for the size-limited upload above.
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/miniapp", tags=["miniapp"])
@@ -427,7 +430,9 @@ async def submit_tutor_application(
     # Fire admin notification (Requirement 11.2) — failures are logged, not raised
     try:
         from app.services import notification_service  # lazy to avoid circular import
-        await notification_service.notify_admin_new_tutor(bot=None, tutor=tutor)
+        from app.services.telegram_client import get_bot
+
+        await notification_service.notify_admin_new_tutor(bot=get_bot(), tutor=tutor)
     except Exception:
         logger.warning(
             "Admin notification failed after mini-app tutor submission",
@@ -537,7 +542,11 @@ async def submit_parent_request(
     # Fire admin notification — failures are logged, not raised
     try:
         from app.services import notification_service  # lazy to avoid circular import
-        await notification_service.notify_admin_student_request(bot=None, request=request)
+        from app.services.telegram_client import get_bot
+
+        await notification_service.notify_admin_student_request(
+            bot=get_bot(), request=request
+        )
     except Exception:
         logger.warning(
             "Admin notification failed after mini-app parent submission",
@@ -623,8 +632,10 @@ async def select_tutor_for_parent(
 
     try:
         from app.services import notification_service  # lazy to avoid circular import
+        from app.services.telegram_client import get_bot
+
         await notification_service.notify_admin_tutor_selected(
-            bot=None, request=request, tutor=tutor
+            bot=get_bot(), request=request, tutor=tutor
         )
     except Exception:
         logger.warning(
@@ -780,6 +791,8 @@ async def confirm_job_application(
     if confirmed:
         try:
             from app.services import notification_service  # lazy to avoid circular import
+            from app.services.telegram_client import get_bot
+
             state = {
                 "id": application.id,
                 "job_id": post.public_post_id,
@@ -795,7 +808,9 @@ async def confirm_job_application(
                     else None
                 ),
             }
-            await notification_service.notify_admin_job_application(bot=None, state=state)
+            await notification_service.notify_admin_job_application(
+                bot=get_bot(), state=state
+            )
         except Exception:
             logger.warning(
                 "Admin notification failed after mini-app job application",
@@ -865,12 +880,25 @@ async def upload_document(
         )
 
     # --- Size validation (Requirements 5.2) ---
-    content = await file.read()
-    if len(content) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File size exceeds the 20 MB limit ({len(content) // (1024 * 1024)} MB received)",
-        )
+    # Read in chunks and abort as soon as the budget is exceeded. Reading the
+    # whole part first and checking afterwards materialises an arbitrarily
+    # large body in the worker's memory, so the limit that exists to prevent
+    # that is the one thing that cannot.
+    content = bytearray()
+    while True:
+        chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        content += chunk
+        if len(content) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=(
+                    f"File size exceeds the 20 MB limit "
+                    f"({(len(content) / (1024 * 1024)):.1f} MB read so far)"
+                ),
+            )
+    content = bytes(content)
 
     # --- document_type validation ---
     doc_type_str = str(document_type).strip().upper()

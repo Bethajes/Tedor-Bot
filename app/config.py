@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 from dotenv import load_dotenv
-from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -31,7 +33,9 @@ class Settings(BaseSettings):
 
     bot_token: str = Field(default="", alias="BOT_TOKEN")
 
-    admin_user_ids: list[int] = Field(default_factory=list, alias="ADMIN_USER_IDS")
+    admin_user_ids: Annotated[list[int], NoDecode] = Field(
+        default_factory=list, alias="ADMIN_USER_IDS"
+    )
     tutor_storage_chat_id: int = Field(default=0, alias="TUTOR_STORAGE_CHAT_ID")
     student_request_chat_id: int = Field(default=0, alias="STUDENT_REQUEST_CHAT_ID")
     support_chat_id: int = Field(default=0, alias="SUPPORT_CHAT_ID")
@@ -40,7 +44,9 @@ class Settings(BaseSettings):
     api_secret: str = Field(default="", alias="API_SECRET")
     api_host: str = Field(default="0.0.0.0", alias="API_HOST")
     api_port: int = Field(default=8000, alias="API_PORT")
-    api_cors_origins: list[str] = Field(default_factory=list, alias="API_CORS_ORIGINS")
+    api_cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, alias="API_CORS_ORIGINS"
+    )
 
     database_url: str = Field(default="sqlite:///data/tutor_index.db", alias="DATABASE_URL")
 
@@ -75,6 +81,25 @@ class Settings(BaseSettings):
 
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _blank_means_unset(cls, data: object) -> object:
+        """Treat a blank ``KEY=`` line as "not configured" rather than a crash.
+
+        The shipped ``.env.example`` leaves the chat IDs, the API port and the
+        prices empty, and pydantic-settings hands that empty string straight to
+        the field, so ``int("")`` aborts the entire import before the bot or the
+        API ever starts. Dropping the key lets each field fall back to its
+        documented default instead.
+        """
+        if isinstance(data, dict):
+            return {
+                key: value
+                for key, value in data.items()
+                if not (isinstance(value, str) and not value.strip())
+            }
+        return data
+
     @field_validator(
         "admin_user_ids",
         "api_cors_origins",
@@ -82,8 +107,22 @@ class Settings(BaseSettings):
     )
     @classmethod
     def _split_csv(cls, value: object) -> object:
+        """Accept both ``a,b,c`` and the JSON ``["a","b"]`` for list settings.
+
+        ``NoDecode`` on the fields stops pydantic-settings from JSON-decoding
+        them before this runs, so both spellings survive to here. An empty
+        value yields an empty list instead of crashing the whole import.
+        """
         if isinstance(value, str):
-            parts = [part.strip() for part in value.split(",")]
+            text = value.strip()
+            if not text:
+                return []
+            if text.startswith("["):
+                try:
+                    return json.loads(text)
+                except json.JSONDecodeError:
+                    pass
+            parts = [part.strip() for part in text.split(",")]
             return [part for part in parts if part]
         return value
 

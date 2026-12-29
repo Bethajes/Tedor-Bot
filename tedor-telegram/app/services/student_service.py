@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from typing import Any
@@ -264,23 +265,38 @@ def contact_display(request: StudentRequest) -> str:
     return " / ".join(parts) if parts else "—"
 
 
+def _escape(value: Any) -> str:
+    """Escape a value interpolated into an HTML-parsed message.
+
+    The archive record for a student request is sent with
+    ``parse_mode=HTML``, but every field below is raw parent input. An
+    ``&`` or ``<`` in a schedule or requirement makes Telegram reject the
+    whole message, which the storage retry loop treats as retryable, so the
+    record is lost. Empty values widen to a dash so they still fill the slot.
+    """
+    text = str("" if value is None else value)
+    if not text:
+        return "—"
+    return html.escape(text, quote=False)
+
+
 def format_request_summary(request: StudentRequest) -> str:
     budget = "—"
     if request.budget is not None:
         budget = f"{request.budget:g} {request.currency}"
     lines = [
-        f"Request ID: {request.public_request_id}",
-        f"Parent: {request.parent_name}",
-        f"Student: {request.student_name}",
-        f"Country: {request.country}",
-        f"Level: {request.education_level}",
-        f"Subject: {request.subject}",
-        f"Language: {request.preferred_language or '—'}",
-        f"Mode: {request.mode}",
+        f"Request ID: {_escape(request.public_request_id)}",
+        f"Parent: {_escape(request.parent_name)}",
+        f"Student: {_escape(request.student_name)}",
+        f"Country: {_escape(request.country)}",
+        f"Level: {_escape(request.education_level)}",
+        f"Subject: {_escape(request.subject)}",
+        f"Language: {_escape(request.preferred_language)}",
+        f"Mode: {_escape(request.mode)}",
         f"Budget: {budget}",
-        f"Schedule: {request.schedule or '—'}",
-        f"Requirements: {request.additional_requirements or '—'}",
-        f"Contact: {contact_display(request)}",
+        f"Schedule: {_escape(request.schedule)}",
+        f"Requirements: {_escape(request.additional_requirements)}",
+        f"Contact: {_escape(contact_display(request))}",
     ]
     return "\n".join(lines)
 
