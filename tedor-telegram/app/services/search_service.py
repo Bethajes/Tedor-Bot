@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.enums import TeachingMode, TutorFilters, TutorStatus
 from app.models import StudentRequest, Tutor
-from app.services import grade_service
+from app.services import grade_service, location_service
 from app.services.currency import is_ethiopia
 from app.services.tutor_service import search_tutors
 
@@ -132,6 +132,14 @@ def mode_matches(tutor_mode: str, wanted: str | None) -> bool:
     return tutor_mode == wanted or tutor_mode == str(TeachingMode.BOTH)
 
 
+def area_matches(tutor: Tutor, request: StudentRequest) -> bool:
+    """Whether the tutor covers the area an in-person request named."""
+    if not request.location or str(request.mode).upper() == str(TeachingMode.ONLINE):
+        return False
+    wanted = location_service.normalize_location(request.location)
+    return bool(wanted) and wanted in tutor.normalized_location_list
+
+
 def score_tutor(tutor: Tutor, request: StudentRequest) -> ScoredTutor:
     """Compute the deterministic score for one tutor/request pair."""
     score = 0
@@ -141,7 +149,9 @@ def score_tutor(tutor: Tutor, request: StudentRequest) -> ScoredTutor:
         score += SCORE_SUBJECT
         reasons.append("subject")
 
-    if levels_overlap(request.education_level, tutor.level_list):
+    # Older tutors registered ``levels``, everyone since has registered
+    # ``grades``. Reading only the first scored every newer tutor as a miss.
+    if levels_overlap(request.education_level, tutor.level_list + tutor.grade_list):
         score += SCORE_LEVEL
         reasons.append("level")
 
@@ -164,6 +174,11 @@ def score_tutor(tutor: Tutor, request: StudentRequest) -> ScoredTutor:
         score += SCORE_BUDGET
         reasons.append("budget")
 
+    # The area breaks ties rather than adding points: it does not apply to
+    # online requests, which must still be able to reach the full score.
+    if area_matches(tutor, request):
+        reasons.append("area")
+
     return ScoredTutor(tutor=tutor, score=score, reasons=tuple(reasons))
 
 
@@ -183,7 +198,7 @@ def match_tutors(
 
     scored = [score_tutor(tutor, request) for tutor in candidates]
     scored = [item for item in scored if item.score > 0]
-    scored.sort(key=lambda item: (-item.score, item.tutor.public_tutor_id))
+    scored.sort(key=lambda item: (-item.score, "area" not in item.reasons, item.tutor.public_tutor_id))
     return scored[:limit]
 
 
@@ -203,6 +218,7 @@ def format_tutor_line(item: ScoredTutor, index: int | None = None) -> str:
     """Single line summary used in the Telegram match list."""
     tutor = item.tutor
     prefix = f"{index}. " if index else ""
+    levels = ", ".join(tutor.level_list or tutor.grade_list) or "—"
     subjects = ", ".join(tutor.subject_list) or "—"
     rate = tutor.etb_rate if is_ethiopia(tutor.country) else tutor.usd_rate
     currency = "ETB" if is_ethiopia(tutor.country) else "USD"
@@ -210,7 +226,7 @@ def format_tutor_line(item: ScoredTutor, index: int | None = None) -> str:
     return (
         f"{prefix}✅ {tutor.display_name} ({tutor.public_tutor_id})\n"
         f"    📚 {subjects}\n"
-        f"    🎓 {', '.join(tutor.level_list) or '—'} | 🧑‍🏫 {tutor.teaching_mode} | 💰 {rate_text}\n"
+        f"    🎓 {levels} | 🧑‍🏫 {tutor.teaching_mode} | 💰 {rate_text}\n"
         f"    Match score: {item.score}/{MAX_SCORE}"
     )
 

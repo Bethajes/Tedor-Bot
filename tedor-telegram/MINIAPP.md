@@ -1,5 +1,9 @@
 # The Tedor Mini App
 
+> The Mini App has grown into the full website. **[WEBAPP.md](WEBAPP.md) is the
+> current guide** to running, deploying and signing in. This page remains for
+> BotFather setup and debugging inside Telegram.
+
 A Telegram Mini App that runs the two conversations the bot runs, as web forms:
 the tutor application and the parent "Request a Tutor" request — plus a job
 application screen opened from a job post's button.

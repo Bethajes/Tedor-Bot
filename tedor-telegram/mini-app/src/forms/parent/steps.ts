@@ -77,9 +77,9 @@ const GRADE_LEVELS: ParentOption[] = [
 
 /** Mirrors `app.bot.options.TEACHING_MODES` — values are the stored enums. */
 const TEACHING_MODES: ParentOption[] = [
-  { value: "ONLINE", label: "💻 Online" },
-  { value: "IN_PERSON", label: "🏠 In person" },
-  { value: "BOTH", label: "🌐 Both" },
+  { value: "ONLINE", label: "Online" },
+  { value: "IN_PERSON", label: "In person" },
+  { value: "BOTH", label: "Both" },
 ];
 
 export const PARENT_STEPS: ParentStep[] = [
@@ -162,6 +162,13 @@ export const PARENT_STEPS: ParentStep[] = [
     kind: "text",
     help: "Phone number or Telegram username so tutors can reach you.",
   },
+];
+
+/** The questions, grouped into pages. */
+export const PARENT_SECTIONS: { title: string; fields: string[] }[] = [
+  { title: "The student", fields: ["student_name", "education_level", "subject", "preferred_language"] },
+  { title: "The lessons", fields: ["mode", "location", "schedule", "additional_requirements"] },
+  { title: "How to reach you", fields: ["parent_name", "contact", "country", "budget"] },
 ];
 
 /** The steps for this request, with the location step dropped when online. */

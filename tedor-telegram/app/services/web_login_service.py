@@ -22,14 +22,14 @@ from __future__ import annotations
 import hashlib
 import logging
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import StudentRequest, Tutor, WebLoginCode, utcnow
+from app.models import StudentRequest, Tutor, WebLoginCode, WebLoginLink, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,10 @@ class IssuedCode:
     delivered: bool
     #: Populated only when ``MINI_APP_DEV_CODES`` is on, i.e. local development.
     dev_code: str | None = None
+    #: For the caller to deliver over Telegram. Never logged, never returned
+    #: over HTTP, and left out of ``repr`` so neither happens by accident.
+    code: str = field(default="", repr=False)
+    telegram_user_id: int = 0
 
 
 def hash_code(code: str) -> str:
@@ -186,6 +190,8 @@ def issue_code(session: Session, phone: str) -> IssuedCode:
     return IssuedCode(
         delivered=False,
         dev_code=code if settings.mini_app_dev_codes else None,
+        code=code,
+        telegram_user_id=telegram_user_id,
     )
 
 
@@ -213,6 +219,12 @@ def redeem_code(session: Session, phone: str, code: str) -> int:
         session.flush()
         raise LoginError("Invalid login attempt")
     if not secrets.compare_digest(row.code_hash, hash_code(str(code).strip())):
+        # Six digits is only a million guesses, so guessing has to run out. The
+        # caller commits on failure too, or this count would be rolled back.
+        row.attempts = int(row.attempts or 0) + 1
+        if row.attempts >= settings.mini_app_code_max_attempts:
+            session.delete(row)
+        session.flush()
         raise LoginError("Invalid login attempt")
     if row.telegram_user_id is None:
         raise LoginError("Invalid login attempt")
@@ -222,8 +234,102 @@ def redeem_code(session: Session, phone: str, code: str) -> int:
     return int(row.telegram_user_id)
 
 
+# ---------------------------------------------------------------------------
+# "Continue with Telegram": works for people with nothing on file yet
+# ---------------------------------------------------------------------------
+
+LINK_TTL_SECONDS = 300
+LINK_PREFIX = "login_"
+
+
+@dataclass(frozen=True)
+class LoginLink:
+    """What the browser receives when it asks to sign in."""
+
+    start_param: str
+    poll_token: str = field(repr=False)
+    match_code: str = ""
+    expires_in: int = LINK_TTL_SECONDS
+
+
+def create_link(session: Session) -> LoginLink:
+    now = utcnow()
+    for stale in session.execute(
+        select(WebLoginLink).where(WebLoginLink.expires_at < now)
+    ).scalars():
+        session.delete(stale)
+    link, poll = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
+    match_code = f"{secrets.randbelow(90) + 10}"
+    session.add(
+        WebLoginLink(
+            link_hash=hash_code(link),
+            poll_hash=hash_code(poll),
+            match_code=match_code,
+            created_at=now,
+            expires_at=now + timedelta(seconds=LINK_TTL_SECONDS),
+        )
+    )
+    session.flush()
+    return LoginLink(f"{LINK_PREFIX}{link}", poll, match_code)
+
+
+def _live_link(session: Session, column, secret: str) -> WebLoginLink | None:
+    row = session.execute(
+        select(WebLoginLink).where(column == hash_code(secret))
+    ).scalar_one_or_none()
+    if row is None or _as_utc(row.expires_at) < utcnow():
+        return None
+    return row
+
+
+def find_link(session: Session, link: str) -> WebLoginLink | None:
+    """An unanswered, unexpired sign-in request."""
+    row = _live_link(session, WebLoginLink.link_hash, link)
+    return row if row is not None and row.telegram_user_id is None else None
+
+
+def approve_link(session: Session, link: str, telegram_user_id: int, name: str = "") -> bool:
+    row = find_link(session, link)
+    if row is None:
+        return False
+    row.telegram_user_id = int(telegram_user_id)
+    row.display_name = str(name or "")[:160]
+    session.flush()
+    return True
+
+
+def deny_link(session: Session, link: str) -> None:
+    row = find_link(session, link)
+    if row is not None:
+        session.delete(row)
+        session.flush()
+
+
+def collect_link(session: Session, poll_token: str) -> tuple[str, int | None, str]:
+    """``("pending"|"approved"|"expired", telegram_user_id, name)``.
+
+    An approved request is deleted as it is read, so it can be used once.
+    """
+    row = _live_link(session, WebLoginLink.poll_hash, poll_token)
+    if row is None:
+        return "expired", None, ""
+    if row.telegram_user_id is None:
+        return "pending", None, ""
+    user_id, name = int(row.telegram_user_id), row.display_name
+    session.delete(row)
+    session.flush()
+    return "approved", user_id, name
+
+
 __all__ = [
     "CODE_DIGITS",
+    "LINK_PREFIX",
+    "LoginLink",
+    "approve_link",
+    "collect_link",
+    "create_link",
+    "deny_link",
+    "find_link",
     "IssuedCode",
     "LoginError",
     "find_user_by_phone",

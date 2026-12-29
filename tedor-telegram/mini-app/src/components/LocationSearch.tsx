@@ -13,6 +13,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import api from "../api/client";
+import { hasCredentials } from "../api/telegram";
 import type { SelectedLocation } from "../forms/tutor/store";
 
 /** How long to wait after the last keystroke before searching. */
@@ -49,6 +50,8 @@ interface SearchResponse {
     latitude: number | null;
     longitude: number | null;
   } | null;
+  /** Partial matches from our own directory. */
+  registry?: LocationSuggestion[];
   suggestions?: RawSuggestion[];
   error?: string | null;
 }
@@ -92,20 +95,24 @@ export function suggestionsFrom(response: SearchResponse): LocationSuggestion[] 
     latitude: item.latitude ?? null,
     longitude: item.longitude ?? null,
   }));
-  if (response.known) {
-    return [
-      {
-        id: response.known.id,
-        name: response.known.name,
-        normalizedName: response.known.normalizedName,
-        city: response.known.city ?? "",
-        latitude: response.known.latitude ?? null,
-        longitude: response.known.longitude ?? null,
-      },
-      ...fromRaw,
-    ];
-  }
-  return fromRaw;
+  const own = [...(response.known ? [response.known] : []), ...(response.registry ?? [])].map(
+    ({ id, name, normalizedName, city, latitude, longitude }) => ({
+      id,
+      name,
+      normalizedName,
+      city: city ?? "",
+      latitude: latitude ?? null,
+      longitude: longitude ?? null,
+    }),
+  );
+  // Our own rows first: only they carry the id that matching links on.
+  const seen = new Set<string>();
+  return [...own, ...fromRaw].filter((item) => {
+    const key = `${item.normalizedName || item.name.toLowerCase()}|${item.city.toLowerCase()}`;
+    if (!item.name || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 export interface LocationSearchProps {
@@ -118,6 +125,8 @@ export interface LocationSearchProps {
   error?: string | null;
   /** Called with the selections for the draft/submit payload. */
   label?: string;
+  /** Keep one place only; choosing another replaces it. */
+  single?: boolean;
   /** Disable the control (e.g. while submitting). */
   disabled?: boolean;
 }
@@ -129,11 +138,13 @@ export default function LocationSearch({
   error = null,
   label = "Tutoring areas",
   disabled = false,
+  single = false,
 }: LocationSearchProps) {
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<LocationSuggestion[]>([]);
   const [open, setOpen] = useState(false);
   const [searching, setSearching] = useState(false);
+  const [searched, setSearched] = useState("");
   const [searchError, setSearchError] = useState<string | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -142,11 +153,17 @@ export default function LocationSearch({
     setSearching(true);
     setSearchError(null);
     try {
-      const response = await api.get<SearchResponse>(
-        `/locations/search?q=${encodeURIComponent(term)}`,
-      );
-      setSuggestions(suggestionsFrom(response));
-      setSearchError(response.error ?? null);
+      const q = encodeURIComponent(term);
+      // Not signed in yet (a parent starting a request): our own directory.
+      const response = hasCredentials()
+        ? await api.get<SearchResponse>(`/locations/search?q=${q}`)
+        : {
+            registry: (await api.get<{ areas: LocationSuggestion[] }>(`/public/areas?q=${q}`)).areas,
+          };
+      const found = suggestionsFrom(response);
+      setSuggestions(found);
+      setSearched(term);
+      setSearchError(found.length ? null : (response as SearchResponse).error ?? null);
     } catch {
       setSuggestions([]);
       setSearchError("We could not search just now. Try adding it manually.");
@@ -173,8 +190,7 @@ export default function LocationSearch({
 
   const add = (location: SelectedLocation) => {
     const already = value.some((item) => item.name === location.name);
-    if (already) return;
-    onChange([...value, location]);
+    if (!already) onChange(single ? [location] : [...value, location]);
     setQuery("");
     setSuggestions([]);
     setOpen(false);
@@ -188,7 +204,7 @@ export default function LocationSearch({
     <div className="space-y-3" data-testid="location-search">
       {optional ? (
         <p
-          className="rounded-lg bg-sky-50 p-3 text-sm text-sky-800"
+          className="rounded bg-page p-3"
           data-testid="online-banner"
         >
           You teach online, so there is no area to choose. You can still add one if
@@ -197,7 +213,7 @@ export default function LocationSearch({
       ) : null}
 
       <div>
-        <label className="mb-1 block text-sm font-medium" htmlFor="location-query">
+        <label className="mb-1.5 block font-semibold" htmlFor="location-query">
           {label}
         </label>
         <input
@@ -206,7 +222,9 @@ export default function LocationSearch({
           value={query}
           disabled={disabled}
           placeholder="Start typing an area, e.g. Bole"
-          className="w-full rounded-lg border border-slate-300 px-3 py-2"
+          autoComplete="off"
+          aria-invalid={Boolean(error)}
+          className="control"
           onChange={(event) => {
             setQuery(event.target.value);
             setOpen(true);
@@ -216,26 +234,26 @@ export default function LocationSearch({
       </div>
 
       {searchError ? (
-        <p className="text-sm text-amber-700" data-testid="location-search-error">
+        <p className="text-sm text-wait-ink" data-testid="location-search-error">
           {searchError}
         </p>
       ) : null}
 
       {open && suggestions.length > 0 ? (
         <ul
-          className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white"
+          className="divide-y divide-rule rounded border border-field bg-surface"
           data-testid="location-suggestions"
         >
           {suggestions.map((suggestion, index) => (
             <li key={`${suggestion.name}-${index}`}>
               <button
                 type="button"
-                className="w-full px-3 py-2 text-left text-sm hover:bg-slate-50"
+                className="min-h-[2.75rem] w-full px-3 py-2 text-left hover:bg-page"
                 onClick={() => add(toSelectedLocation(suggestion))}
               >
-                <span className="font-medium">{suggestion.name}</span>
+                <span className="font-semibold">{suggestion.name}</span>
                 {suggestion.city ? (
-                  <span className="ml-2 text-xs text-slate-500">{suggestion.city}</span>
+                  <span className="ml-2 text-sm text-muted">{suggestion.city}</span>
                 ) : null}
               </button>
             </li>
@@ -243,8 +261,14 @@ export default function LocationSearch({
         </ul>
       ) : null}
 
+      {open && !searching && !searchError && suggestions.length === 0 && query.trim().length >= 2 && searched === query.trim() ? (
+        <p className="text-sm text-muted" role="status">
+          We do not have “{searched}” yet. Add it below.
+        </p>
+      ) : null}
+
       {open && searching ? (
-        <p className="text-sm text-slate-500" data-testid="location-searching">
+        <p className="text-sm text-muted" data-testid="location-searching">
           Searching…
         </p>
       ) : null}
@@ -254,13 +278,13 @@ export default function LocationSearch({
           {value.map((item) => (
             <li
               key={item.name}
-              className="flex items-center gap-2 rounded-full bg-tedor-50 px-3 py-1 text-sm"
+              className="flex items-center gap-1 rounded bg-tint-strong pl-3 font-semibold text-brand-ink"
             >
               <span>{item.name}</span>
               <button
                 type="button"
                 aria-label={`Remove ${item.name}`}
-                className="text-slate-500"
+                className="flex h-11 w-9 items-center justify-center"
                 onClick={() => remove(item.name)}
               >
                 ✕
@@ -271,7 +295,7 @@ export default function LocationSearch({
       ) : null}
 
       {error ? (
-        <p className="text-sm text-red-600" role="alert">
+        <p className="text-sm font-medium text-bad-ink" role="alert">
           {error}
         </p>
       ) : null}
@@ -288,11 +312,11 @@ export default function LocationSearch({
       ) : (
         <button
           type="button"
-          className="text-sm text-tedor-700 underline"
+          className="link"
           data-testid="add-manually"
           onClick={() => setManualOpen(true)}
         >
-          Add manually
+          Add an area that is not listed
         </button>
       )}
     </div>
@@ -317,6 +341,18 @@ function ManualLocationForm({
   const submit = async () => {
     if (!name.trim()) {
       setError("Please enter the area name.");
+      return;
+    }
+    if (!hasCredentials()) {
+      // Kept as typed; the team links it to the directory afterwards.
+      onCreated({
+        id: null,
+        name: name.trim(),
+        normalizedName: name.trim().toLowerCase(),
+        city: city.trim(),
+        latitude: null,
+        longitude: null,
+      });
       return;
     }
     setSaving(true);
@@ -346,34 +382,34 @@ function ManualLocationForm({
   };
 
   return (
-    <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-3">
-      <label className="block text-sm">
-        <span className="mb-1 block font-medium">Area name</span>
+    <div className="space-y-3 rounded bg-page p-4">
+      <label className="block">
+        <span className="mb-1 block font-semibold">Area name</span>
         <input
-          className="w-full rounded-lg border border-slate-300 px-3 py-2"
+          className="control"
           value={name}
           disabled={disabled}
           onChange={(event) => setName(event.target.value)}
         />
       </label>
-      <label className="block text-sm">
-        <span className="mb-1 block font-medium">City (optional)</span>
+      <label className="block">
+        <span className="mb-1 block font-semibold">City (optional)</span>
         <input
-          className="w-full rounded-lg border border-slate-300 px-3 py-2"
+          className="control"
           value={city}
           disabled={disabled}
           onChange={(event) => setCity(event.target.value)}
         />
       </label>
       {error ? (
-        <p className="text-sm text-red-600" role="alert">
+        <p className="text-sm font-medium text-bad-ink" role="alert">
           {error}
         </p>
       ) : null}
       <div className="flex gap-2">
         <button
           type="button"
-          className="rounded-lg bg-tedor-500 px-3 py-2 text-sm text-white disabled:opacity-50"
+          className="btn btn-primary"
           disabled={saving || disabled}
           onClick={() => void submit()}
         >
@@ -381,7 +417,7 @@ function ManualLocationForm({
         </button>
         <button
           type="button"
-          className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+          className="btn btn-secondary"
           onClick={onCancel}
         >
           Cancel

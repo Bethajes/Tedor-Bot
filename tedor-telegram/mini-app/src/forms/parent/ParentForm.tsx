@@ -1,364 +1,334 @@
 /**
- * The parent "Request a Tutor" form.
+ * Asking for a tutor.
  *
- * The same fields as the bot conversation, driven by ``steps.ts``. Two rules
- * differ from a naive copy of the bot flow and both come from the data:
- *
- * * The budget is labelled in the request's own currency — ETB for an Ethiopian
- *   family, USD for everybody else — because the number they type is stored in
- *   exactly that currency.
- * * The location step disappears entirely for an online-only request: there is
- *   no place to go, and asking for one would be a step they cannot complete
- *   (Requirement 6.3).
- *
- * On submit the parent gets the public request ID, plus any tutors already
- * matched to it, each with a Select Tutor button (Requirement 6.5).
+ * Nobody signs in until the last page: the questions are answered first and
+ * kept on this device, so a parent is not turned away at the door. The amount
+ * is labelled in the request's own currency, because the number typed is stored
+ * in exactly that currency.
  */
 
-import { useEffect, useMemo, useState } from "react";
-
-import ProgressBar from "../../components/ProgressBar";
-import LocationSearch from "../../components/LocationSearch";
+import { useEffect, useRef, useState } from "react";
 import api from "../../api/client";
+import { hasCredentials, initDataUser } from "../../api/telegram";
+import FieldControl, { type Question } from "../../components/FieldControl";
+import LocationSearch from "../../components/LocationSearch";
+import SharePhone from "../../components/SharePhone";
+import Steps, { focusFirstError } from "../../components/Steps";
+import { Notice, PageHead } from "../../components/ui";
+import { GRADES, SUBJECTS, gradeLabel } from "../../lib/format";
+import { MainAction, buzz, useClosingGuard } from "../../lib/telegramUi";
+import { errorText, useApi } from "../../lib/useApi";
+import { RequestMatches } from "../../pages/AccountPage";
+import { routeHash } from "../../pages/route";
 import type { SelectedLocation } from "../tutor/store";
-import { budgetLabel, currencyForCountry } from "./currency";
-import { PARENT_STEPS, stepsForMode, type ParentStep } from "./steps";
-
-/** One matched tutor, as `POST /api/miniapp/parent/submit` returns them. */
-export interface MatchedTutor {
-  public_tutor_id: string;
-  display_name: string;
-  subjects: string[];
-  levels: string[];
-  teaching_mode: string;
-  city: string;
-  score: number;
-  max_score: number;
-  reasons: string[];
-}
-
-export interface SubmitResult {
-  public_request_id: string;
-  status: string;
-  currency: string;
-  matches: MatchedTutor[];
-}
+import { budgetLabel } from "./currency";
+import { PARENT_SECTIONS, PARENT_STEPS, stepsForMode, type ParentStep } from "./steps";
 
 type Values = Record<string, unknown>;
 
-export default function ParentForm() {
-  const [values, setValues] = useState<Values>({});
-  const [stepIndex, setStepIndex] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+export interface SubmitResult {
+  public_request_id: string;
+  matches: unknown[];
+}
+
+export const DRAFT_KEY = "tedor_parent_draft";
+const AUTOSAVE_MS = 1000;
+
+function localDraft(): Values {
+  try {
+    return JSON.parse(window.localStorage.getItem(DRAFT_KEY) ?? "{}") as Values;
+  } catch {
+    return {};
+  }
+}
+
+function keepLocal(values: Values | null): void {
+  try {
+    if (values) window.localStorage.setItem(DRAFT_KEY, JSON.stringify(values));
+    else window.localStorage.removeItem(DRAFT_KEY);
+  } catch {
+    /* storage blocked: the server draft still covers a signed-in parent */
+  }
+}
+
+/** Telegram already knows the parent's name; they can still change it. */
+function fromTelegram(): Values {
+  const user = initDataUser();
+  const name = [user?.first_name, user?.last_name].filter(Boolean).join(" ");
+  return name ? { parent_name: name } : {};
+}
+
+const filled = (value: unknown) =>
+  value !== undefined && value !== null && value !== "" && !(Array.isArray(value) && !value.length);
+
+export function problemWith(step: ParentStep, values: Values): string | null {
+  const value = values[step.field];
+  if (!filled(value)) {
+    if (step.optional) return null;
+    if (step.kind === "location") return "Choose the area where lessons will happen.";
+    return step.options ? "Choose one to continue." : "This is needed to find a tutor.";
+  }
+  if (step.field === "budget") {
+    const amount = Number(String(value).replace(/,/g, ""));
+    if (!Number.isFinite(amount) || amount < 0) return "Enter the budget as a number, for example 300.";
+  }
+  if (step.field === "contact") {
+    const text = String(value).trim();
+    if (!/^[+0-9][0-9\s\-()]{5,}$/.test(text) && !/^@[A-Za-z0-9_]{4,}$/.test(text)) {
+      return "Enter a phone number, or a Telegram username that starts with @.";
+    }
+  }
+  return null;
+}
+
+/** How a question reads on this page; the stored field and values are the bot's. */
+function question(step: ParentStep, values: Values): Question {
+  switch (step.field) {
+    case "student_name":
+      return { ...step, label: "Student's name", help: undefined };
+    case "education_level":
+      return {
+        ...step,
+        label: "Grade",
+        help: "Choose more than one if several children need lessons.",
+        options: GRADES.map((value) => ({ value, label: gradeLabel(value) })),
+      };
+    case "subject":
+      return { ...step, suggestions: SUBJECTS, help: undefined, maximum: 120 };
+    case "preferred_language":
+      return { ...step, label: "Language for lessons", help: undefined, suggestions: ["Amharic", "English", "Afaan Oromo", "Tigrinya", "Somali"] };
+    case "mode":
+      return { ...step, label: "Where should lessons happen?", help: undefined };
+    case "schedule":
+      return { ...step, label: "Which days and times suit you?", help: "For example, weekdays from 4 to 6 in the afternoon.", maximum: 160 };
+    case "additional_requirements":
+      return { ...step, kind: "longtext", label: "Anything else the tutor should know?", help: undefined, maximum: 1000 };
+    case "parent_name":
+      return { ...step, label: "Your name", help: undefined };
+    case "contact":
+      return { ...step, label: "Phone number or Telegram username", help: "Only our team and the tutor you choose will see it." };
+    case "country":
+      return { ...step, help: undefined };
+    case "budget":
+      return { ...step, label: budgetLabel(values.country as string), help: "What you can comfortably pay per hour." };
+    default:
+      return step;
+  }
+}
+
+export default function ParentForm({
+  tutorId,
+  initial = {},
+}: {
+  /** The tutor whose "Request this tutor" button led here. */
+  tutorId?: string;
+  initial?: Values;
+}) {
+  const signedIn = hasCredentials();
+  const [values, setValues] = useState<Values>(() => ({
+    country: "Ethiopia",
+    ...fromTelegram(),
+    ...localDraft(),
+    ...Object.fromEntries(Object.entries(initial).filter(([, value]) => filled(value))),
+  }));
+  const [section, setSection] = useState(() => Math.min(Number(localDraft()._section) || 0, PARENT_SECTIONS.length - 1));
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<SubmitResult | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+  const changed = useRef(false);
+  const top = useRef<HTMLDivElement | null>(null);
+  const tutor = useApi<{ id: string; name: string }>(
+    tutorId ? `/public/tutors/${encodeURIComponent(tutorId)}` : null,
+  );
 
-  // An online-only request drops the location step, so the step list is
-  // recomputed whenever the mode changes and the index follows it.
-  const steps = useMemo(() => stepsForMode(values.mode), [values.mode]);
+  const [touched, setTouched] = useState(false);
+  useClosingGuard(touched && !result);
+
+  // A draft from another device, for the questions not answered on this one.
+  useEffect(() => {
+    if (!signedIn) return;
+    let current = true;
+    api.get<Values>("/miniapp/parent/draft").then(
+      (draft) => {
+        if (!current || !draft) return;
+        const { _step, _section, ...saved } = draft;
+        setValues((now) => ({ ...saved, ...Object.fromEntries(Object.entries(now).filter(([, v]) => filled(v))) }));
+      },
+      () => undefined, // nothing saved
+    );
+    return () => {
+      current = false;
+    };
+  }, [signedIn]);
 
   useEffect(() => {
-    if (stepIndex > steps.length - 1) setStepIndex(Math.max(0, steps.length - 1));
-  }, [steps, stepIndex]);
+    if (!changed.current || result) return;
+    keepLocal({ ...values, _section: section });
+    if (!signedIn) return;
+    const timer = setTimeout(() => {
+      void api.post("/miniapp/parent/draft", { ...values, _section: section }).catch(() => undefined);
+    }, AUTOSAVE_MS);
+    return () => clearTimeout(timer);
+  }, [values, section, signedIn, result]);
 
-  // The draft is saved on every step change, like the tutor form.
-  useEffect(() => {
-    void api
-      .post("/miniapp/parent/draft", { ...values, _step: stepIndex })
-      .catch(() => undefined);
-  }, [values, stepIndex]);
+  const steps = stepsForMode(values.mode);
+  const inSection = (index: number) =>
+    PARENT_SECTIONS[index].fields
+      .map((field) => steps.find((step) => step.field === field))
+      .filter((step): step is ParentStep => step !== undefined);
 
-  const setValue = (field: string, value: unknown) => {
+  const check = (index: number) => {
+    const found: Record<string, string> = {};
+    for (const step of inSection(index)) {
+      const message = problemWith(step, values);
+      if (message) found[step.field] = message;
+    }
+    return found;
+  };
+
+  const go = (index: number) => {
+    changed.current = true;
+    setErrors({});
+    setSection(index);
+    window.scrollTo?.(0, 0);
+  };
+
+  const set = (field: string, value: unknown) => {
+    changed.current = true;
+    setTouched(true);
     setValues((prev) => ({ ...prev, [field]: value }));
-    setError(null);
+    if (errors[field]) setErrors(({ [field]: _, ...rest }) => rest);
   };
 
-  const validate = (step: ParentStep): string | null => {
-    const value = values[step.field];
-    const blank =
-      value === undefined ||
-      value === null ||
-      value === "" ||
-      (Array.isArray(value) && value.length === 0);
-    if (step.kind === "location") {
-      if (!blank) return null;
-      return "Please choose the area where the tutoring will happen.";
-    }
-    if (blank) {
-      if (step.optional) return null;
-      return "This field is required.";
-    }
-    if (step.field === "budget") {
-      const amount = Number(value);
-      if (!Number.isFinite(amount) || amount < 0) {
-        return "Please enter the budget as a number.";
-      }
-    }
-    if (step.field === "contact") {
-      const text = String(value).trim();
-      if (!/^[+0-9][0-9\s\-()]{5,}$/.test(text) && !/^@[A-Za-z0-9_]{4,}$/.test(text)) {
-        return "Please enter a phone number or a Telegram username.";
-      }
-    }
-    return null;
-  };
+  const last = section === PARENT_SECTIONS.length - 1;
 
-  const next = () => {
-    const step = steps[stepIndex];
-    if (!step) return;
-    const message = validate(step);
-    setError(message);
-    if (message) return;
-    setStepIndex((index) => Math.min(index + 1, steps.length));
-  };
-
-  const back = () => {
-    setError(null);
-    setStepIndex((index) => Math.max(0, index - 1));
-  };
-
-  const submit = async () => {
-    for (const step of steps) {
-      const message = validate(step);
-      if (message) {
-        setError(message);
-        setStepIndex(steps.indexOf(step));
+  const next = async () => {
+    const upTo = last ? PARENT_SECTIONS.map((_, index) => index) : [section];
+    for (const index of upTo) {
+      const found = check(index);
+      if (Object.keys(found).length) {
+        if (index !== section) go(index);
+        setErrors(found);
+        focusFirstError(top.current);
         return;
       }
     }
-    setSubmitting(true);
-    setSubmitError(null);
+    if (!last) return go(section + 1);
+
+    if (!signedIn) {
+      keepLocal({ ...values, _section: section });
+      const back = routeHash({ screen: "parent", ref: tutorId }).slice(1);
+      window.location.hash = routeHash({ screen: "login", next: back });
+      return;
+    }
+    setBusy(true);
+    setProblem(null);
     try {
-      const payload = {
-        ...values,
-        location:
-          values.location === undefined
-            ? ""
-            : ((values.location as SelectedLocation[])?.[0]?.name ?? ""),
-        location_selections: values.location ?? [],
-      };
-      const response = await api.post<SubmitResult>("/miniapp/parent/submit", payload);
-      setResult(response);
+      const places = steps.some((step) => step.field === "location")
+        ? ((values.location as SelectedLocation[] | undefined) ?? [])
+        : [];
+      const { _section, ...answers } = values;
+      const sent = await api.post<SubmitResult>("/miniapp/parent/submit", {
+        ...answers,
+        budget: filled(values.budget) ? String(values.budget).replace(/,/g, "") : null,
+        location: places[0]?.name ?? "",
+        location_selections: places,
+      });
+      keepLocal(null);
+      if (tutor.data) {
+        // The request is in either way; if this fails they can still choose below.
+        await api
+          .post("/miniapp/parent/select-tutor", { request_id: sent.public_request_id, tutor_id: tutor.data.id })
+          .catch(() => undefined);
+      }
+      buzz("success");
+      setResult(sent);
+      window.scrollTo?.(0, 0);
     } catch (caught) {
-      setSubmitError(
-        caught instanceof Error ? caught.message : "We could not send your request.",
-      );
+      buzz("error");
+      setProblem(errorText(caught));
     } finally {
-      setSubmitting(false);
+      setBusy(false);
     }
   };
 
   if (result) {
     return (
-      <div className="p-4" data-testid="parent-confirmation">
-        <h1 className="mb-2 text-lg font-semibold">Request sent</h1>
-        <p className="mb-4 text-sm text-slate-600">
-          Your request ID is <strong>{result.public_request_id}</strong>. Keep it for
-          any follow-up with our team.
-        </p>
-
-        {result.matches.length > 0 ? (
-          <div data-testid="parent-matches">
-            <h2 className="mb-2 font-medium">Tutors who fit this request</h2>
-            <ul className="space-y-2">
-              {result.matches.map((match) => (
-                <li
-                  key={match.public_tutor_id}
-                  className="rounded-lg border border-slate-200 bg-white p-3"
-                >
-                  <p className="font-medium">{match.display_name}</p>
-                  <p className="text-xs text-slate-500">
-                    {match.public_tutor_id} · Match {match.score}/{match.max_score}
-                  </p>
-                  <button
-                    type="button"
-                    className="mt-2 rounded-lg bg-tedor-500 px-3 py-1 text-sm text-white"
-                    data-testid={`select-tutor-${match.public_tutor_id}`}
-                    onClick={() =>
-                      api
-                        .post("/miniapp/parent/select-tutor", {
-                          request_id: result.public_request_id,
-                          tutor_id: match.public_tutor_id,
-                        })
-                        .catch(() => undefined)
-                    }
-                  >
-                    Select Tutor
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
+      <div className="wrap max-w-3xl" data-testid="parent-confirmation">
+        <PageHead title="Request sent">
+          We will contact you soon. Your reference is <strong className="text-ink">{result.public_request_id}</strong>.
+        </PageHead>
+        <h2 className="text-xl font-bold">Tutors who fit</h2>
+        <RequestMatches id={result.public_request_id} />
+        <a className="link mt-8 inline-block" href="#screen=me">
+          See all my requests
+        </a>
       </div>
     );
   }
 
-  const step = steps[stepIndex];
-  const isLast = stepIndex === steps.length - 1;
-  const locations = (values.location as SelectedLocation[] | undefined) ?? [];
-
   return (
-    <div className="p-4" data-testid="parent-form">
-      <ProgressBar current={stepIndex + 1} total={steps.length} />
+    <div className="wrap max-w-3xl pt-8" ref={top} data-testid="parent-form">
+      <Steps titles={PARENT_SECTIONS.map((item) => item.title)} current={section} />
+      <h1 className="mt-6 text-3xl font-bold tracking-tight">{PARENT_SECTIONS[section].title}</h1>
+      {tutor.data ? <p className="mt-1 text-muted">You are asking for {tutor.data.name}.</p> : null}
 
-      {step ? (
-        <>
-          <h1 className="mb-1 text-lg font-semibold">
-            {step.field === "budget"
-              ? budgetLabel(values.country as string)
-              : step.label}
-          </h1>
-          {step.help ? <p className="mb-3 text-sm text-slate-600">{step.help}</p> : null}
-          {step.field === "budget" ? (
-            <p className="mb-2 text-xs text-slate-500" data-testid="budget-currency">
-              Amounts are in {currencyForCountry(values.country as string)}.
-            </p>
-          ) : null}
-
-          {step.kind === "location" ? (
-            <LocationSearch
-              value={locations}
-              onChange={(next) => setValue("location", next)}
-              error={error}
-              label="Where should the tutoring happen?"
-            />
-          ) : (
-            <StepControl
-              step={step}
-              values={values}
-              error={error}
-              onChange={setValue}
-            />
-          )}
-        </>
-      ) : null}
-
-      {submitError ? (
-        <p className="mt-2 text-sm text-red-600" role="alert" data-testid="parent-submit-error">
-          {submitError}
-        </p>
-      ) : null}
-
-      <div className="mt-6 flex gap-2">
-        {stepIndex > 0 ? (
-          <button
-            type="button"
-            className="rounded-lg border border-slate-300 px-4 py-2"
-            onClick={back}
-          >
-            Back
-          </button>
-        ) : null}
-        {isLast ? (
-          <button
-            type="button"
-            className="flex-1 rounded-lg bg-tedor-500 px-4 py-2 text-white disabled:opacity-50"
-            data-testid="parent-submit"
-            disabled={submitting}
-            onClick={() => void submit()}
-          >
-            {submitting ? "Sending…" : "Send request"}
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="flex-1 rounded-lg bg-tedor-500 px-4 py-2 text-white"
-            data-testid="parent-next"
-            onClick={next}
-          >
-            Next
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/** The control for a step, chosen by its kind. */
-function StepControl({
-  step,
-  values,
-  error,
-  onChange,
-}: {
-  step: ParentStep;
-  values: Values;
-  error: string | null;
-  onChange: (field: string, value: unknown) => void;
-}) {
-  const inputClass = "w-full rounded-lg border border-slate-300 px-3 py-2";
-
-  if (step.kind === "choice" || step.kind === "multiselect") {
-    const selected = step.kind === "multiselect" ? ((values[step.field] as string[]) ?? []) : [];
-    return (
-      <fieldset>
-        <legend className="sr-only">{step.label}</legend>
-        <div className={step.options && step.options.length > 8 ? "grid gap-2" : "grid grid-cols-2 gap-2"}>
-          {(step.options ?? []).map((option) => {
-            const isSelected =
-              step.kind === "multiselect"
-                ? selected.includes(option.value)
-                : values[step.field] === option.value;
-            return (
-              <label
-                key={option.value}
-                className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${
-                  isSelected ? "border-tedor-500 bg-tedor-50" : "border-slate-200"
-                }`}
-              >
-                <input
-                  type={step.kind === "multiselect" ? "checkbox" : "radio"}
-                  name={step.field}
-                  value={option.value}
-                  checked={isSelected}
-                  onChange={(event) => {
-                    if (step.kind === "multiselect") {
-                      onChange(
-                        step.field,
-                        event.target.checked
-                          ? [...selected, option.value]
-                          : selected.filter((item) => item !== option.value),
-                      );
-                    } else {
-                      onChange(step.field, option.value);
-                    }
-                  }}
+      <form
+        className="mt-6"
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          void next();
+        }}
+      >
+        <div className="space-y-7">
+          {inSection(section).map((step) =>
+            step.kind === "location" ? (
+              <LocationSearch
+                key={step.field}
+                single
+                label="Area"
+                value={(values.location as SelectedLocation[] | undefined) ?? []}
+                onChange={(value) => set("location", value)}
+                error={errors.location}
+              />
+            ) : (
+              <div key={step.field}>
+                <FieldControl
+                  question={question(step, values)}
+                  value={values[step.field]}
+                  error={errors[step.field]}
+                  onChange={(value) => set(step.field, value)}
                 />
-                <span>{option.label}</span>
-              </label>
-            );
-          })}
+                {step.field === "contact" ? <SharePhone onPhone={(phone) => set("contact", phone)} /> : null}
+              </div>
+            ),
+          )}
         </div>
-        {error ? (
-          <p className="mt-2 text-sm text-red-600" role="alert">
-            {error}
+        {problem ? <div className="mt-6"><Notice tone="bad" testId="parent-submit-error">{problem}</Notice></div> : null}
+        {last && !signedIn ? (
+          <p className="mt-6 text-muted">
+            Next you sign in with Telegram so we know who to answer. Your answers stay here.
           </p>
         ) : null}
-      </fieldset>
-    );
-  }
-
-  return (
-    <div>
-      <label className="mb-1 block text-sm font-medium" htmlFor={`field-${step.field}`}>
-        {step.label}
-      </label>
-      <input
-        id={`field-${step.field}`}
-        data-testid={`input-${step.field}`}
-        className={inputClass}
-        type={step.kind === "float" ? "number" : "text"}
-        step={step.kind === "float" ? "0.01" : undefined}
-        value={(values[step.field] as string | number | undefined) ?? ""}
-        onChange={(event) => onChange(step.field, event.target.value)}
-      />
-      {error ? (
-        <p className="mt-1 text-sm text-red-600" role="alert" data-testid={`error-${step.field}`}>
-          {error}
-        </p>
-      ) : null}
+        <div className="mt-8 flex flex-wrap gap-3">
+          {section > 0 ? (
+            <button type="button" className="btn btn-secondary" onClick={() => go(section - 1)}>
+              Back
+            </button>
+          ) : null}
+          <MainAction
+            label={!last ? "Continue" : !signedIn ? "Sign in and send" : busy ? "Sending…" : "Send request"}
+            busy={busy}
+            final={last}
+            testId={last ? "parent-submit" : "parent-next"}
+            onPress={() => void next()}
+          />
+          {/* Lets Enter move on, which a plain button would not. */}
+          <button type="submit" className="hidden" disabled={busy} tabIndex={-1} aria-hidden="true" />
+        </div>
+      </form>
     </div>
   );
 }

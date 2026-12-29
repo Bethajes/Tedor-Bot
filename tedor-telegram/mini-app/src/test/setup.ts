@@ -1,24 +1,20 @@
-/**
- * Test setup: jsdom does not implement these, and both the client and the
- * components rely on them.
- */
-
 import "@testing-library/jest-dom/vitest";
+import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
+import { clearWebToken } from "../api/telegram";
 
-// jsdom has no window.scrollIntoView; the form calls it to bring an error
-// into view.
-if (!Element.prototype.scrollIntoView) {
-  Element.prototype.scrollIntoView = vi.fn();
-}
+window.scrollTo = vi.fn() as unknown as typeof window.scrollTo;
 
-// The Telegram SDK script is not loaded in tests. Every test sets up the shape
-// it needs explicitly, so the global starts empty rather than half-populated.
 beforeEach(() => {
-  window.sessionStorage.clear();
-  delete window.Telegram;
+  window.location.hash = "";
 });
 
 afterEach(() => {
+  cleanup();
+  clearWebToken();
+  window.localStorage.clear();
+  window.sessionStorage.clear();
+  delete window.Telegram;
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });

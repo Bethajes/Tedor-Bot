@@ -66,7 +66,7 @@ const DOCUMENT_LABELS: Record<string, string> = {
   UNIVERSITY_ENTRANCE_RESULT: "University entrance exam result",
   CURRENT_UNIVERSITY_DOCUMENT: "Current university document",
   BACHELORS_DEGREE: "Bachelor's degree certificate",
-  MSC_DEGREE: "Master's degree certificate",
+  MSC_DEGREE: "Master's degree or enrolment document",
   SECONDARY_LEAVING_RESULT: "Secondary school leaving result",
   OTHER_CERTIFICATE: "Other academic certificate",
 };
@@ -136,7 +136,11 @@ export default function FileUpload({
     }
   }, []);
 
+  // Read through a ref: two uploads running together each finish with the list
+  // as it is then, not as it was when they started, or one would drop the other.
+  const latest = useRef(documents);
   const notify = (next: UploadedDocument[]) => {
+    latest.current = next;
     setDocuments(next);
     onChange?.(next);
     const missing = requiredTypes.filter(
@@ -166,7 +170,7 @@ export default function FileUpload({
       await api.postForm("/miniapp/documents/upload", form);
       setStates((prev) => ({ ...prev, [documentType]: "done" }));
       notify([
-        ...documents.filter((doc) => doc.documentType !== documentType),
+        ...latest.current.filter((doc) => doc.documentType !== documentType),
         { documentType, label: documentLabel(documentType), fileName: file.name },
       ]);
     } catch (caught) {
@@ -180,54 +184,62 @@ export default function FileUpload({
   };
 
   return (
-    <div className="space-y-3" data-testid="file-upload">
-      {requiredTypes.length === 0 ? (
-        <p className="text-sm text-slate-500">
-          No documents are required for your education level yet.
-        </p>
-      ) : null}
-
-      {requiredTypes.map((type) => {
-        const state = states[type] ?? "idle";
-        const error = errors[type] ?? null;
-        return (
-          <div key={type} className="rounded-lg border border-slate-200 bg-white p-3">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-medium">{documentLabel(type)}</span>
-              {state === "done" ? (
-                <span className="text-sm text-green-600" data-testid={`done-${type}`}>
-                  ✓ Uploaded
-                </span>
-              ) : null}
-              {state === "uploading" ? (
-                <span className="text-sm text-slate-500" data-testid={`uploading-${type}`}>
-                  Uploading…
-                </span>
-              ) : null}
-            </div>
-            <input
-              ref={(element) => {
-                inputs.current[type] = element;
-              }}
-              type="file"
-              accept={UPLOAD_ACCEPT}
-              disabled={disabled || state === "uploading"}
-              aria-label={`Upload ${documentLabel(type)}`}
-              data-testid={`input-${type}`}
-              className="mt-2 block w-full text-sm"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file) void upload(type, file);
-              }}
-            />
-            {error ? (
-              <p className="mt-1 text-sm text-red-600" role="alert" data-testid={`error-${type}`}>
-                {error}
-              </p>
-            ) : null}
-          </div>
-        );
-      })}
+    <div data-testid="file-upload">
+      <ul className="divide-y divide-rule border-y border-rule">
+        {requiredTypes.map((type) => {
+          const state = states[type] ?? "idle";
+          const error = errors[type] ?? null;
+          const fileName = documents.find((doc) => doc.documentType === type)?.fileName;
+          const uploading = state === "uploading";
+          return (
+            <li key={type} className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 py-4">
+              <div className="min-w-0">
+                <p className="font-semibold">{documentLabel(type)}</p>
+                {uploading ? (
+                  <p className="text-muted" role="status" data-testid={`uploading-${type}`}>
+                    Uploading…
+                  </p>
+                ) : state === "done" ? (
+                  <p className="break-all text-brand-ink" data-testid={`done-${type}`}>
+                    Uploaded{fileName ? `: ${fileName}` : ""}
+                  </p>
+                ) : (
+                  <p className="text-muted">Photo or PDF, up to 20 MB</p>
+                )}
+                {error ? (
+                  <p className="mt-1 text-sm font-medium text-bad-ink" role="alert" data-testid={`error-${type}`}>
+                    {error}
+                  </p>
+                ) : null}
+              </div>
+              <label
+                className={`btn focus-within:outline focus-within:outline-[3px] focus-within:outline-offset-2 focus-within:outline-flame ${
+                  state === "done" ? "btn-secondary" : "btn-primary"
+                } ${disabled || uploading ? "pointer-events-none opacity-60" : "cursor-pointer"}`}
+              >
+                {state === "done" ? "Replace" : error ? "Choose another" : "Choose file"}
+                <input
+                  ref={(element) => {
+                    inputs.current[type] = element;
+                  }}
+                  type="file"
+                  accept={UPLOAD_ACCEPT}
+                  disabled={disabled || uploading}
+                  aria-label={`Upload ${documentLabel(type)}`}
+                  data-testid={`input-${type}`}
+                  className="sr-only"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    // Cleared so picking the same file after a failure counts.
+                    event.target.value = "";
+                    if (file) void upload(type, file);
+                  }}
+                />
+              </label>
+            </li>
+          );
+        })}
+      </ul>
     </div>
   );
 }

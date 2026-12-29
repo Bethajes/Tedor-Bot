@@ -15,8 +15,15 @@ from app.bot.handlers.common import (
     safe_edit,
     safe_reply,
 )
-from app.bot.keyboards.main import help_keyboard, how_it_works_keyboard, main_menu_keyboard
+from app.bot.keyboards.main import (
+    help_keyboard,
+    how_it_works_keyboard,
+    main_menu_keyboard,
+    open_app_keyboard,
+)
 from app.config import settings
+from app.database import session_scope
+from app.models import SharedContact, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +48,7 @@ HOW_IT_WORKS = (
 HELP_TEXT = (
     "ℹ️ <b>Available commands</b>\n\n"
     "/start — open the main menu\n"
+    "/app — open the Tedor app inside Telegram\n"
     "/help — show this list\n"
     "/id — show your own Telegram user ID\n"
     "/cancel — stop the current form and return to the menu\n"
@@ -101,6 +109,33 @@ async def website_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         main_menu_keyboard(),
         parse_mode=ParseMode.HTML,
     )
+
+
+async def app_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """``/app`` — shortcuts into the Mini App."""
+    keyboard = open_app_keyboard()
+    if keyboard is None:
+        await safe_reply(
+            update,
+            "The app is not switched on yet. Everything works here in the chat.",
+            main_menu_keyboard(),
+        )
+        return
+    await safe_reply(update, "Open Tedor inside Telegram:", keyboard)
+
+
+async def save_shared_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Keep a number the Mini App asked for, until its form collects it.
+
+    Only the sender's own: anyone can forward somebody else's contact card.
+    """
+    message, user = update.effective_message, update.effective_user
+    contact = getattr(message, "contact", None)
+    if contact is None or user is None or contact.user_id != user.id:
+        return
+    phone = "+" + str(contact.phone_number).lstrip("+")
+    with session_scope() as session:
+        session.merge(SharedContact(telegram_user_id=user.id, phone=phone, shared_at=utcnow()))
 
 
 async def id_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -171,6 +206,8 @@ __all__ = [
     "HELP_TEXT",
     "HOW_IT_WORKS",
     "WELCOME",
+    "app_command",
+    "save_shared_contact",
     "cancel",
     "help_command",
     "id_command",

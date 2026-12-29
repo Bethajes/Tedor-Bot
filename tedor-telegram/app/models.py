@@ -1075,6 +1075,48 @@ class WebLoginCode(Base):
     consumed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: Wrong guesses so far. The code is discarded once there are too many.
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+
+
+class WebLoginLink(Base):
+    """A browser waiting for its owner to approve the sign-in in Telegram.
+
+    Two separate secrets, both stored hashed. ``link_hash`` travels in the
+    ``t.me`` link; ``poll_hash`` stays in the browser that asked. Seeing the
+    link is therefore not enough to collect the session it approves.
+    """
+
+    __tablename__ = "web_login_links"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    link_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    poll_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    #: Two digits shown in both places, so a person can tell the request is theirs.
+    match_code: Mapped[str] = mapped_column(String(4))
+    telegram_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    display_name: Mapped[str] = mapped_column(String(160), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class SharedContact(Base):
+    """A phone number somebody chose to share with the bot.
+
+    Telegram sends the number to the bot, never to the page that asked, so it
+    waits here for the form. The number is Telegram's own record of the account,
+    not something typed.
+    """
+
+    __tablename__ = "shared_contacts"
+
+    telegram_user_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=False
+    )
+    phone: Mapped[str] = mapped_column(String(40))
+    shared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class PendingDocument(Base):

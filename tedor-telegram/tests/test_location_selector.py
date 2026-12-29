@@ -341,7 +341,7 @@ async def test_a_stale_result_button_asks_for_a_fresh_search(api_env, db, stub):
         text_update("", bot=context.bot), context, state=505
     )
     session = LocationSession.get(context)
-    session.set_suggestions(PLACES, now=0.0)
+    session.set_suggestions(PLACES, now=__import__("time").monotonic() - 3600)
     await location_selector.handle_callback(
         callback_update("loc:choose:0", bot=context.bot), context, state=505
     )

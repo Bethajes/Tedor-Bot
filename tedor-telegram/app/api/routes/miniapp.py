@@ -17,6 +17,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
+from app.api.client_ip import client_ip
 from app.api.miniapp.auth import (
     WEB_TOKEN_TTL_SECONDS,
     AuthError,
@@ -26,7 +27,13 @@ from app.api.miniapp.auth import (
 )
 from app.config import settings
 from app.database import get_db
-from app.enums import DocumentType, JobApplicationStatus
+from app.enums import (
+    DocumentType,
+    JobApplicationStatus,
+    RequestStatus,
+    TeachingMode,
+    TutorStatus,
+)
 from app.models import Tutor
 from app.services import draft_service
 from app.services import job_application_service as applications
@@ -49,6 +56,10 @@ from app.services.tutor_profile_service import (
     create_ethiopian_tutor,
     present_document_types,
     record_document,
+    set_grades,
+    set_locations,
+    set_subjects,
+    update_profile_fields,
 )
 from app.services.tutor_service import (
     TutorValidationError,
@@ -135,29 +146,20 @@ _PRIVATE_FIELDS = frozenset(
 )
 
 
-def _enforce_login_code_limit(request: Request) -> None:
-    """Rate limit the web-login code endpoints per client address.
+def _enforce_login_limit(request: Request, scope: str, limit: int) -> None:
+    """Rate limit the sign-in endpoints per client address.
 
-    These are the only Mini App routes reachable without a credential, so they
-    are the only ones an anonymous caller can spend. The limit is per client
-    address rather than per phone number because the phone number is exactly
-    the value an anonymous caller should not be able to hammer.
+    These are the only Mini App routes reachable without a credential. Asking
+    for a code and typing one in are counted apart: they shared one allowance
+    of three, so two typos locked a person out for an hour.
     """
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        key = forwarded.split(",")[0].strip()
-    else:
-        key = request.client.host if request.client else "unknown"
     verdict = rate_limit.allow(
-        "miniapp_login_code",
-        key,
-        limit=settings.mini_app_code_rate_limit,
-        window=settings.mini_app_code_rate_window,
+        scope, client_ip(request), limit=limit, window=settings.mini_app_code_rate_window
     )
     if not verdict.allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many requests. Please try again later.",
+            detail="Too many tries. Please wait a few minutes and try again.",
             headers={"Retry-After": str(verdict.retry_after)},
         )
 
@@ -216,7 +218,7 @@ def _tutor_to_public_dict(tutor: Tutor) -> dict[str, Any]:
 
 
 @router.post("/auth/code", status_code=status.HTTP_202_ACCEPTED)
-def request_login_code(
+async def request_login_code(
     body: dict[str, Any],
     request: Request,
     session: DbSession,
@@ -228,7 +230,7 @@ def request_login_code(
     failure, so it can neither be used to enumerate applicants nor to send
     messages in bulk (Requirements 2.5, 2.6).
     """
-    _enforce_login_code_limit(request)
+    _enforce_login_limit(request, "miniapp_login_code", settings.mini_app_code_rate_limit)
 
     try:
         issued = web_login_service.issue_code(session, str(body.get("phone") or ""))
@@ -241,11 +243,76 @@ def request_login_code(
             detail="We could not send a code to that number.",
         ) from None
 
+    delivered = await _deliver_login_code(issued)
+    if not delivered and issued.dev_code is None:
+        # Same words as an unknown number, so this cannot tell them apart.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="We could not send a code to that number.",
+        )
+
     return {
         "sent": True,
-        "delivered": issued.delivered,
+        "delivered": delivered,
         "dev_code": issued.dev_code,
     }
+
+
+async def _deliver_login_code(issued: web_login_service.IssuedCode) -> bool:
+    """Send the code to its owner's Telegram chat."""
+    from app.services import notification_service  # lazy to avoid circular import
+    from app.services.telegram_client import get_bot
+
+    minutes = max(1, settings.mini_app_code_ttl_seconds // 60)
+    return await notification_service.send_text(
+        get_bot(),
+        issued.telegram_user_id,
+        f"🔐 Your Tedor Tutors sign-in code is <b>{issued.code}</b>\n\n"
+        f"It works for {minutes} minutes. Never share it with anyone, including "
+        "people who say they work for Tedor.",
+    )
+
+
+@router.post("/auth/telegram/start", status_code=status.HTTP_201_CREATED)
+async def start_telegram_login(request: Request, session: DbSession) -> dict[str, Any]:
+    """Begin "Continue with Telegram": a link to open and a token to poll with."""
+    from app.bot.handlers.common import resolve_bot_username  # lazy: circular import
+    from app.services.telegram_client import get_bot
+
+    _enforce_login_limit(request, "miniapp_login_link", settings.mini_app_link_rate_limit)
+    username = await resolve_bot_username(get_bot())
+    if not username:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram sign-in is not available right now.",
+        )
+    link = web_login_service.create_link(session)
+    session.commit()
+    return {
+        "url": f"https://t.me/{username}?start={link.start_param}",
+        "poll_token": link.poll_token,
+        "match_code": link.match_code,
+        "expires_in": link.expires_in,
+    }
+
+
+@router.post("/auth/telegram/poll")
+def poll_telegram_login(body: dict[str, Any], session: DbSession) -> dict[str, Any]:
+    """Whether the person approved yet; the session token once they have."""
+    state, user_id, name = web_login_service.collect_link(
+        session, str(body.get("poll_token") or "")
+    )
+    session.commit()
+    if state != "approved" or user_id is None:
+        return {"status": state}
+    try:
+        token = create_web_token(user_id, name=name)
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The web login is not configured.",
+        ) from exc
+    return {"status": state, "access_token": token, "expires_in": WEB_TOKEN_TTL_SECONDS}
 
 
 @router.post("/auth/verify", status_code=status.HTTP_200_OK)
@@ -260,7 +327,7 @@ def verify_login_code(
     yields, so every other Mini App route is unchanged by the web login
     (Requirements 2.5, 2.6).
     """
-    _enforce_login_code_limit(request)
+    _enforce_login_limit(request, "miniapp_login_verify", settings.mini_app_link_rate_limit)
 
     try:
         telegram_user_id = web_login_service.redeem_code(
@@ -270,7 +337,7 @@ def verify_login_code(
         )
         session.commit()
     except web_login_service.LoginError:
-        session.rollback()
+        session.commit()  # keeps the wrong-guess count
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="That code did not work.",
@@ -313,6 +380,60 @@ def get_tutor_profile(session: DbSession, user: CurrentUser) -> dict[str, Any]:
     # Ownership guard (Requirements 2.6, 12.3): identity is always server-derived,
     # but we assert it explicitly to guard against future refactors.
     _ensure_owner(tutor, user)
+    return _tutor_to_public_dict(tutor)
+
+
+def _teaching_mode(value: Any) -> str | None:
+    text = str(value or "").strip().upper()
+    if text and text not in {str(mode) for mode in TeachingMode}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Choose online, in person, or both.",
+        )
+    return text or None
+
+
+@router.patch("/tutor/profile")
+def update_tutor_profile(
+    body: dict[str, Any], session: DbSession, user: CurrentUser
+) -> dict[str, Any]:
+    """Change or complete a profile that already exists.
+
+    Uses the setters behind the bot's /edit_profile, so both ways in validate
+    identically. A blank value is ignored rather than erasing an answer.
+    """
+    tutor = get_tutor_by_telegram_id(session, user.id)
+    if tutor is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Tutor profile not found"
+        )
+    _ensure_owner(tutor, user)
+
+    values = {key: value for key, value in body.items() if value not in (None, "", [])}
+    mode = _teaching_mode(values.pop("teaching_mode", None))
+    # The score is checked against the maximum, so the maximum goes first.
+    if "entrance_exam_max_score" in values:
+        values = {"entrance_exam_max_score": values.pop("entrance_exam_max_score"), **values}
+    try:
+        if mode:
+            tutor.teaching_mode = mode
+        if "locations" in values:
+            raw = values.pop("locations")
+            names = [item.get("name") if isinstance(item, dict) else item for item in raw]
+            set_locations(session, tutor, names, selections=[i for i in raw if isinstance(i, dict)])
+        if "grades" in values:
+            set_grades(session, tutor, values.pop("grades"))
+        if "subjects" in values:
+            set_subjects(session, tutor, values.pop("subjects"))
+        update_profile_fields(session, tutor, values)
+        session.commit()
+    except (ProfileValidationError, TutorValidationError) as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+
+    session.refresh(tutor)
     return _tutor_to_public_dict(tutor)
 
 
@@ -382,6 +503,10 @@ async def submit_tutor_application(
     """
     # Enforce server-derived identity
     body["telegram_user_id"] = user.id
+    body["teaching_mode"] = _teaching_mode(body.get("teaching_mode"))
+    # Status is an admin's decision; the service honours it for imports.
+    for key in ("status", "storage_status"):
+        body.pop(key, None)
 
     # Check for an existing tutor record
     existing = get_tutor_by_telegram_id(session, user.id)
@@ -509,6 +634,34 @@ def save_parent_draft(
 # ---------------------------------------------------------------------------
 
 
+def _check_parent_request(body: dict[str, Any]) -> None:
+    """Reject what the form would, and attach the chosen place by id."""
+    problem = None
+    if str(body.get("mode") or "").upper() not in {str(mode) for mode in TeachingMode}:
+        problem = "Choose online, in person, or both."
+    elif not str(body.get("contact") or body.get("phone") or "").strip():
+        problem = "Add a phone number or Telegram username so we can reach you."
+    elif body.get("budget") not in (None, ""):
+        try:
+            budget = float(body["budget"])
+        except (TypeError, ValueError):
+            budget = -1
+        if not 0 <= budget < 1_000_000:  # also false for NaN
+            problem = "Enter the budget as a positive number."
+    if problem:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=problem)
+
+    body["mode"] = str(body["mode"]).upper()
+    if body["mode"] == str(TeachingMode.ONLINE):
+        body["location"] = ""
+        return
+    # The form sent the id under a name nothing read, so requests lost their link
+    # to the location directory.
+    picked = body.get("location_selections") or []
+    if picked and isinstance(picked[0], dict) and picked[0].get("id"):
+        body["location_id"] = picked[0]["id"]
+
+
 @router.post("/parent/submit", status_code=status.HTTP_201_CREATED)
 async def submit_parent_request(
     body: dict[str, Any],
@@ -521,6 +674,7 @@ async def submit_parent_request(
     Requirements: 9.6, 11.3
     """
     body["telegram_user_id"] = user.id
+    _check_parent_request(body)
 
     try:
         request = create_student_request(session, body)
@@ -538,6 +692,20 @@ async def submit_parent_request(
     # Clear parent draft after successful submission
     draft_service.delete_draft(session, user.id, "parent")
     session.commit()
+
+    # Post it to the requests channel, as the bot does. Website requests never
+    # were, so the team watching that channel did not see them.
+    try:
+        from app.services.telegram_client import get_bot
+
+        archive_bot = get_bot()
+        if archive_bot is not None:
+            await storage_service.TelegramStorageService(archive_bot).store_student_request(
+                request.public_request_id
+            )
+            session.refresh(request)
+    except Exception:
+        logger.exception("Request %s was not archived", request.public_request_id)
 
     # Fire admin notification — failures are logged, not raised
     try:
@@ -566,7 +734,7 @@ async def submit_parent_request(
                     "public_tutor_id": tutor.public_tutor_id,
                     "display_name": tutor.display_name,
                     "subjects": tutor.subject_list,
-                    "levels": tutor.level_list,
+                    "levels": tutor.level_list or tutor.grade_list,
                     "teaching_mode": tutor.teaching_mode,
                     "city": tutor.city,
                     "score": item.score,
@@ -621,10 +789,15 @@ async def select_tutor_for_parent(
     _ensure_owner(request, user, detail="This request belongs to another user")
 
     tutor = get_tutor_by_tdr_id(session, tdr_id)
-    if tutor is None:
+    # Only a verified tutor is ever offered, so only one can be picked.
+    if tutor is None or tutor.status != TutorStatus.VERIFIED:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Tutor not found",
+        )
+    if request.status == RequestStatus.CLOSED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="This request is closed."
         )
 
     assign_tutor(session, request, tdr_id)
@@ -715,6 +888,15 @@ def get_job_details(
             "reason": assessment.reason,
         }
 
+    # The one hard rule (tutor category) was only enforced in the bot.
+    blocked = applications.hard_block(tutor, post)
+    if blocked:
+        return {
+            "job_reference": post.public_post_id,
+            "profile_state": "BLOCKED",
+            "reason": blocked,
+        }
+
     # Start or retrieve the application row, then evaluate
     application, _ = applications.start_or_get_application(session, tutor, post)
     evaluation = applications.evaluate_and_store(session, tutor, post, application)
@@ -784,6 +966,23 @@ async def confirm_job_application(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Forbidden",
         )
+
+    # Checked again here: the screen is a hint, not proof, and an application
+    # begun in the bot can exist before the profile is complete.
+    assessment = profile_completion_service.assess(tutor)
+    if not assessment.is_complete:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Finish your tutor profile before applying.",
+        )
+    blocked = applications.hard_block(tutor, post)
+    if blocked:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=blocked)
+
+    # A withdrawn application still counts as submitted, so submitting it again
+    # did nothing and the tutor could never come back.
+    if existing.status == JobApplicationStatus.WITHDRAWN:
+        applications.reopen(session, existing)
 
     application, confirmed = applications.submit(session, existing)
     session.commit()

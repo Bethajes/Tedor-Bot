@@ -48,6 +48,11 @@ export interface TutorState {
   draftStepIndex: number | null;
   error: string | null;
   submitError: string | null;
+  submitting: boolean;
+  /** Changing a profile already on file, rather than applying. */
+  editing: boolean;
+  /** The profile as it was opened, to send only what changed. */
+  baseline: TutorValues;
   submitted: {
     publicTutorId: string;
     status: string;
@@ -65,6 +70,8 @@ export interface TutorState {
   discardDraft: () => void;
   saveDraft: () => Promise<void>;
   submit: () => Promise<void>;
+  /** Open a saved profile for editing at a step. */
+  editProfile: (values: TutorValues, stepIndex: number) => void;
   reset: () => void;
 }
 
@@ -108,6 +115,15 @@ export function submitPayload(values: TutorValues): TutorValues {
   return payload;
 }
 
+/** Only the answers that differ from the saved profile. */
+export function changedValues(values: TutorValues, baseline: TutorValues): TutorValues {
+  return Object.fromEntries(
+    Object.entries(submitPayload(values)).filter(
+      ([key, value]) => JSON.stringify(value) !== JSON.stringify(baseline[key]),
+    ),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Draft persistence middleware
 // ---------------------------------------------------------------------------
@@ -128,6 +144,9 @@ const createTutorState: StateCreator<TutorState> = (set, get) => ({
   draftStepIndex: null,
   error: null,
   submitError: null,
+  submitting: false,
+  editing: false,
+  baseline: {},
   submitted: null,
 
   setValue(field, value) {
@@ -194,14 +213,35 @@ const createTutorState: StateCreator<TutorState> = (set, get) => ({
     }
   },
 
-async submit() {
-      set({ submitError: null });
+  editProfile(values, stepIndex) {
+    // `editing` first: moving the step is what triggers a draft save.
+    set({ editing: true, values, baseline: values });
+    set({ stepIndex, draftLoaded: true, draftStepIndex: null });
+  },
+
+  async submit() {
+      if (get().submitting) return;
+      set({ submitError: null, submitting: true });
       try {
+        if (get().editing) {
+          const saved = await api.patch<{ public_tutor_id: string; status: string }>(
+            "/miniapp/tutor/profile",
+            changedValues(get().values, get().baseline),
+          );
+          set({
+            submitting: false,
+            submitted: { publicTutorId: saved.public_tutor_id, status: saved.status },
+          });
+          return;
+        }
         const result = await api.post<{ public_tutor_id: string; status: string }>(
           "/miniapp/tutor/submit",
           submitPayload(get().values),
         );
-        set({ submitted: { publicTutorId: result.public_tutor_id, status: result.status } });
+        set({
+          submitting: false,
+          submitted: { publicTutorId: result.public_tutor_id, status: result.status },
+        });
       } catch (error) {
         // 409 means this account already has an application — which is what
         // the tutor was trying to achieve, not a failure. Showing a raw
@@ -214,6 +254,7 @@ async submit() {
             );
             if (profile?.public_tutor_id) {
               set({
+                submitting: false,
                 submitted: {
                   publicTutorId: profile.public_tutor_id,
                   status: profile.status ?? "PENDING",
@@ -228,6 +269,7 @@ async submit() {
           }
         }
         set({
+          submitting: false,
           submitError:
             error instanceof Error ? error.message : "We could not submit your application.",
         });
@@ -235,7 +277,17 @@ async submit() {
     },
 
   reset() {
-    set({ values: {}, stepIndex: 0, draftStepIndex: null, submitted: null });
+    set({
+      values: {},
+      stepIndex: 0,
+      draftStepIndex: null,
+      draftLoaded: false,
+      editing: false,
+      submitting: false,
+      submitted: null,
+      submitError: null,
+      error: null,
+    });
   },
 });
 
@@ -280,6 +332,10 @@ const draftPersistence: StateCreator<TutorState, [], [], TutorState> = (
   const setWithPersist: SetState = (partial, replace) => {
     set(partial, replace);
     const step = get().stepIndex;
+    if (get().editing) {
+      lastStep = step;
+      return;
+    }
     if (step !== lastStep) {
       lastStep = step;
       void persist();

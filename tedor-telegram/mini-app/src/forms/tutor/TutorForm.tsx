@@ -1,486 +1,423 @@
 /**
- * The tutor application form.
+ * The tutor application, and the same form again for editing a profile.
  *
- * One step at a time, driven entirely by ``steps.ts``: the same fields, in the
- * same order, as the bot conversation — so a tutor who starts in Telegram and
- * finishes in the Mini App never answers the same question twice.
- *
- * Navigation is Back / Next / Submit with a progress bar, validation runs for
- * the current step on Next (inline errors, scrolled to the first one), and the
- * draft is persisted to the server on every step change by the store's
- * middleware (Requirements 3.1–3.7, 8.1–8.4).
+ * Someone with a profile on file used to be shown an empty application whose
+ * Send button could only answer "already applied", so nothing could ever be
+ * corrected or completed on the web. Now the form opens on their answers.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
-import ProgressBar from "../../components/ProgressBar";
+import { useEffect, useRef, useState } from "react";
+import api from "../../api/client";
+import { hasCredentials } from "../../api/telegram";
+import FieldControl from "../../components/FieldControl";
 import FileUpload from "../../components/FileUpload";
 import LocationSearch from "../../components/LocationSearch";
-import api from "../../api/client";
-import { TUTOR_STEPS, type TutorStep } from "./steps";
+import SharePhone from "../../components/SharePhone";
+import Steps, { focusFirstError } from "../../components/Steps";
+import { Facts, Loading, Notice, PageHead } from "../../components/ui";
+import { MainAction, buzz, useClosingGuard } from "../../lib/telegramUi";
+import { routeHash } from "../../pages/route";
+import {
+  REVIEW_TITLE,
+  SECTIONS,
+  firstStepOf,
+  questionsIn,
+  requiredDocuments,
+  sectionAt,
+} from "./sections";
+import { stepIndexFor, type TutorStep } from "./steps";
 import { useTutorStore, type SelectedLocation, type UploadedDocument } from "./store";
 import { validateStepValue } from "./validators";
 
-/** Document types this tutor must supply, mirroring the server's rule. */
-export function requiredDocumentTypes(requiredTypes?: string[]): string[] {
-  if (requiredTypes && requiredTypes.length > 0) return requiredTypes;
-  // With no level chosen yet, the pair every Ethiopian application needs.
-  return ["UNIVERSITY_TRANSCRIPT", "UNIVERSITY_ENTRANCE_RESULT"];
+interface Profile {
+  public_tutor_id: string;
+  name: string;
+  document_types?: string[];
+  teaching_locations?: { location: string; normalized_location: string }[];
+  [key: string]: unknown;
 }
+
+/** A saved profile as form answers. */
+export function valuesFromProfile(profile: Profile): Record<string, unknown> {
+  const values: Record<string, unknown> = {
+    full_name: profile.name,
+    locations: (profile.teaching_locations ?? []).map((row) => ({
+      id: null,
+      name: row.location,
+      normalizedName: row.normalized_location,
+      city: "",
+      latitude: null,
+      longitude: null,
+    })),
+  };
+  for (const section of SECTIONS.keys()) {
+    for (const { field } of questionsIn(section, {})) {
+      if (field in values || field === "documents") continue;
+      const value = profile[field];
+      if (value !== null && value !== undefined && value !== "") {
+        values[field] = typeof value === "number" ? String(value) : value;
+      }
+    }
+  }
+  return values;
+}
+
+const AUTOSAVE_MS = 1500;
 
 export interface TutorFormProps {
-  /**
-   * Open on this step instead of the first.
-   *
-   * The job screen sends a tutor here with the first step their profile is
-   * missing (Requirement 7.2), so they are not asked again for what they
-   * already filled in.
-   */
-  startAt?: number | null;
+  /** Open on the page with this question. */
+  startField?: string;
+  /** The job that sent the tutor here, to go back to afterwards. */
+  jobReference?: string;
 }
 
-export default function TutorForm({ startAt = null }: TutorFormProps = {}) {
-  const {
-    values,
-    stepIndex,
-    saving,
-    draftLoaded,
-    draftStepIndex,
-    error,
-    submitError,
-    submitted,
-    setValue,
-    goToStep,
-    resumeDraft,
-    discardDraft,
-    submit,
-  } = useTutorStore();
+export default function TutorForm({ startField, jobReference }: TutorFormProps = {}) {
+  const store = useTutorStore();
+  const { values, stepIndex, saving, draftLoaded, editing, submitted, submitting } = store;
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [resume, setResume] = useState(false);
+  const [onFile, setOnFile] = useState<string[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const top = useRef<HTMLDivElement | null>(null);
+  const signedIn = hasCredentials();
 
-  const [fieldError, setFieldError] = useState<string | null>(null);
-  const [resumeOffered, setResumeOffered] = useState(false);
-  const [existingDocuments, setExistingDocuments] = useState<string[]>([]);
-  const [documentsReady, setDocumentsReady] = useState(false);
-  const topRef = useRef<HTMLDivElement | null>(null);
-
-  // Load the draft and, for a returning tutor, which documents are already on
-  // file. One effect, so the form cannot open on a step it is about to replace.
   useEffect(() => {
-    let cancelled = false;
+    if (!signedIn) return;
+    let current = true;
+    const state = useTutorStore.getState;
+    const startAt = startField ? stepIndexFor(startField) : -1;
+    state().reset();
     void (async () => {
-      const hasDraft = await useTutorStore.getState().loadDraft();
-      if (cancelled) return;
-
-      if (startAt !== null) {
-        // Arrived from the job screen: go straight to the missing step rather
-        // than offering to resume where they were before (Requirement 7.2).
-        useTutorStore.getState().goToStep(startAt);
-        return;
-      }
-      if (hasDraft && useTutorStore.getState().draftStepIndex !== null) {
-        setResumeOffered(true);
-      }
-
       try {
-        const profile = await api.get<{ document_types?: string[] }>(
-          "/miniapp/tutor/profile",
-        );
-        if (!cancelled) setExistingDocuments(profile?.document_types ?? []);
-      } catch {
-        // No profile yet: every document is still outstanding, which is the
-        // correct thing to show a first-time applicant.
+        const profile = await api.get<Profile>("/miniapp/tutor/profile");
+        if (!current) return;
+        if (profile?.public_tutor_id) {
+          setOnFile(profile.document_types ?? []);
+          state().editProfile(valuesFromProfile(profile), Math.max(0, startAt));
+          return;
+        }
+      } catch (caught) {
+        if (!current) return;
+        // 404 is a first application. Anything else must not look like one, or
+        // a dropped connection would show a tutor an empty form.
+        if ((caught as { status?: number }).status !== 404) {
+          setLoadError(caught instanceof Error ? caught.message : "Could not load your application.");
+          return;
+        }
       }
+      const hasDraft = await state().loadDraft();
+      if (!current) return;
+      const answered = Object.values(state().values).some(
+        (value) => value !== "" && value !== undefined && !(Array.isArray(value) && !value.length),
+      );
+      if (hasDraft && answered) setResume(true);
     })();
     return () => {
-      cancelled = true;
+      current = false;
     };
-    // Runs once on mount: `startAt` is fixed for the life of the screen.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [signedIn, startField]);
 
-  const step: TutorStep | undefined = TUTOR_STEPS[stepIndex];
-  const isReview = step === undefined;
+  const [touched, setTouched] = useState(false);
+  useClosingGuard(touched && !submitted);
+  useEffect(() => {
+    if (submitted) buzz("success");
+    else if (store.submitError) buzz("error");
+  }, [submitted, store.submitError]);
 
-  const validateCurrent = useCallback((): boolean => {
-    if (!step) return true;
-    if (step.kind === "documents") {
-      if (!documentsReady) {
-        setFieldError("Please attach every required document.");
-        return false;
-      }
-      setFieldError(null);
-      return true;
-    }
-    const message = validateStepValue(
-      step.field,
-      values[step.field],
-      values,
-      step.optional === true,
+  // Save while a page is being filled, not only when it is finished.
+  const changed = useRef(false);
+  useEffect(() => {
+    if (!changed.current || editing || submitted || submitting) return;
+    const timer = setTimeout(() => {
+      changed.current = false;
+      void useTutorStore.getState().saveDraft();
+    }, AUTOSAVE_MS);
+    return () => clearTimeout(timer);
+  }, [values, editing, submitted, submitting]);
+
+  if (!signedIn) {
+    const next = `screen=tutor${jobReference ? `&ref=${jobReference}` : ""}`;
+    return (
+      <div className="wrap" data-testid="tutor-sign-in">
+        <PageHead title="Apply to teach">
+          Sign in first, so your answers and documents are saved to you as you go.
+        </PageHead>
+        <a className="btn btn-primary" href={routeHash({ screen: "login", next })}>
+          Sign in with Telegram
+        </a>
+      </div>
     );
-    setFieldError(message);
-    if (message) {
-      topRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-      return false;
-    }
-    return true;
-  }, [step, values, documentsReady]);
-
-  const nextStep = () => {
-    if (!validateCurrent()) return;
-    goToStep(stepIndex + 1);
-  };
-
-  const previousStep = () => {
-    setFieldError(null);
-    goToStep(Math.max(0, stepIndex - 1));
-  };
-
-  const locations = (values.locations as SelectedLocation[] | undefined) ?? [];
-  const documentTypes = useMemo(
-    () => requiredDocumentTypes(),
-    [values.education_level],
-  );
-  // Documents already on file, plus any uploaded before the application was
-  // submitted. A first-time applicant has no profile at all yet, so the
-  // profile call 404s and the staged uploads are the only record that those
-  // files exist — without this they would be asked for twice.
-  const uploadedTypes = useMemo(() => {
-    const staged = (values.documents as { documentType: string }[] | undefined) ?? [];
-    return Array.from(
-      new Set([...existingDocuments, ...staged.map((d) => d.documentType)]),
+  }
+  if (loadError) {
+    return (
+      <div className="wrap py-10">
+        <Notice tone="bad">{loadError}</Notice>
+        <button type="button" className="btn btn-secondary mt-4" onClick={() => window.location.reload()}>
+          Try again
+        </button>
+      </div>
     );
-  }, [existingDocuments, values.documents]);
-
+  }
   if (submitted) {
     return (
-      <div className="p-4 text-center" data-testid="tutor-submitted">
-        <h1 className="mb-2 text-lg font-semibold">
-          {submitted.alreadyApplied ? "Application already on file" : "Application received"}
-        </h1>
-        <p className="mb-1">
-          Your TDR ID is <strong>{submitted.publicTutorId}</strong>.
+      <div className="wrap max-w-2xl" data-testid="tutor-submitted">
+        <PageHead
+          title={editing ? "Profile saved" : submitted.alreadyApplied ? "We already have your application" : "Application sent"}
+        >
+          {editing
+            ? "Families and job matching use your new answers from now on."
+            : "Our team checks your documents next and tells you the result on Telegram."}
+        </PageHead>
+        <p>
+          Your tutor ID is <strong>{submitted.publicTutorId}</strong>.
         </p>
-        <p className="text-sm text-slate-600">
-          {submitted.alreadyApplied
-            ? "We already have your application, so nothing needs resending. Our team is reviewing it now."
-            : "Our team is reviewing your profile and documents now."}
-        </p>
+        <div className="mt-6 flex flex-wrap gap-3">
+          {jobReference ? (
+            <a className="btn btn-primary" href={routeHash({ screen: "job", ref: jobReference })}>
+              Back to job {jobReference}
+            </a>
+          ) : (
+            <a className="btn btn-primary" href="#screen=jobs">
+              See open jobs
+            </a>
+          )}
+          <a className="btn btn-secondary" href="#screen=me">
+            My account
+          </a>
+        </div>
       </div>
     );
   }
+  if (!draftLoaded) return <div className="wrap"><Loading what="your application" testId="tutor-loading" /></div>;
 
-  if (!draftLoaded) {
+  if (resume) {
     return (
-      <div className="p-4 text-center text-sm text-slate-500" data-testid="tutor-loading">
-        Loading your application…
-      </div>
-    );
-  }
-
-  if (resumeOffered) {
-    return (
-      <div className="p-4" data-testid="resume-prompt">
-        <h1 className="mb-2 text-lg font-semibold">Continue your application?</h1>
-        <p className="mb-4 text-sm text-slate-600">
-          We saved your answers up to step {(draftStepIndex ?? 0) + 1}.
-        </p>
-        <div className="flex gap-2">
-          <button
-            type="button"
-            className="rounded-lg bg-tedor-500 px-4 py-2 text-white"
-            data-testid="resume-draft"
-            onClick={() => {
-              resumeDraft();
-              setResumeOffered(false);
-            }}
-          >
-            Continue where I left off
+      <div className="wrap" data-testid="resume-prompt">
+        <PageHead title="Continue your application?">
+          You stopped at “{SECTIONS[sectionAt(store.draftStepIndex ?? 0)]?.title ?? REVIEW_TITLE}”. Your answers are saved.
+        </PageHead>
+        <div className="flex flex-wrap gap-3">
+          <button type="button" className="btn btn-primary" data-testid="resume-draft" onClick={() => { store.resumeDraft(); setResume(false); }}>
+            Continue
           </button>
-          <button
-            type="button"
-            className="rounded-lg border border-slate-300 px-4 py-2"
-            data-testid="start-over"
-            onClick={() => {
-              discardDraft();
-              setResumeOffered(false);
-            }}
-          >
-            Start again
+          <button type="button" className="btn btn-secondary" data-testid="start-over" onClick={() => { store.discardDraft(); setResume(false); }}>
+            Clear my answers and start again
           </button>
         </div>
       </div>
     );
   }
 
-  return (
-    <div className="p-4" data-testid="tutor-form">
-      <ProgressBar
-        current={Math.min(stepIndex + 1, TUTOR_STEPS.length)}
-        total={TUTOR_STEPS.length}
-      />
-      {saving ? (
-        <p className="mb-2 text-xs text-slate-500" data-testid="saving">
-          Saving…
-        </p>
-      ) : null}
+  const section = sectionAt(stepIndex);
+  const review = section >= SECTIONS.length;
+  const staged = ((values.documents as UploadedDocument[] | undefined) ?? []).map((doc) => doc.documentType);
+  const uploaded = [...new Set([...onFile, ...staged])];
+  const documentTypes = requiredDocuments(values.education_level);
 
-      <div ref={topRef}>
-        {isReview ? (
-          <ReviewSummary values={values} documentsReady={documentsReady} />
+  /** The problem with one answer, or null. */
+  const problemWith = (step: TutorStep): string | null => {
+    if (step.kind === "documents") {
+      return documentTypes.every((type) => uploaded.includes(type)) ? null : "Add every document on this list.";
+    }
+    // The saved number is never sent back to the browser, so a blank one here
+    // means "unchanged".
+    if (editing && step.field === "phone" && !values.phone) return null;
+    return validateStepValue(step.field, values[step.field], values, step.optional === true);
+  };
+
+  const check = (index: number): Record<string, string> => {
+    const found: Record<string, string> = {};
+    for (const step of questionsIn(index, values)) {
+      const problem = problemWith(step);
+      if (problem) found[step.field] = problem;
+    }
+    return found;
+  };
+
+  const go = (index: number) => {
+    setErrors({});
+    store.goToStep(firstStepOf(index));
+    window.scrollTo?.(0, 0);
+  };
+
+  const next = () => {
+    const found = check(section);
+    setErrors(found);
+    if (Object.keys(found).length) focusFirstError(top.current);
+    else go(section + 1);
+  };
+
+  const send = () => {
+    // An older draft can reach this page with gaps, so everything is checked.
+    // When editing, old gaps may stay; only wrong answers stop the save.
+    for (const index of SECTIONS.keys()) {
+      const found = check(index);
+      if (editing) {
+        for (const field of Object.keys(found)) {
+          const value = values[field];
+          if (!value || (Array.isArray(value) && !value.length)) delete found[field];
+        }
+      }
+      if (Object.keys(found).length) {
+        go(index);
+        setErrors(found);
+        focusFirstError(top.current);
+        return;
+      }
+    }
+    void store.submit();
+  };
+
+  const set = (field: string, value: unknown) => {
+    changed.current = true;
+    setTouched(true);
+    store.setValue(field, value);
+    if (errors[field]) setErrors(({ [field]: _, ...rest }) => rest);
+  };
+
+  const titles = [...SECTIONS.map((item) => item.title), editing ? "Check and save" : REVIEW_TITLE];
+  const current = SECTIONS[section];
+
+  return (
+    <div className="wrap max-w-3xl pt-8" ref={top} data-testid="tutor-form">
+      <Steps titles={titles} current={section} />
+      <h1 className="mt-6 text-3xl font-bold tracking-tight">{titles[section]}</h1>
+      {current?.intro ? <p className="mt-1 text-muted">{current.intro}</p> : null}
+
+      <div className="mt-6 space-y-7">
+        {review ? (
+          <Review
+            values={values}
+            editing={editing}
+            documents={documentTypes.every((type) => uploaded.includes(type)) ? "All added" : "Some are missing"}
+            onEdit={go}
+          />
         ) : (
-          <>
-            <h1 className="mb-1 text-lg font-semibold">{step.label}</h1>
-            {step.help ? (
-              <p className="mb-3 text-sm text-slate-600">{step.help}</p>
-            ) : null}
-            <StepControl
-              step={step}
-              values={values}
-              error={fieldError}
-              locations={locations}
-              documentTypes={documentTypes}
-              existingDocuments={uploadedTypes}
-              onChange={(value) => setValue(step.field, value)}
-              onDocumentsReady={setDocumentsReady}
-            />
-          </>
+          questionsIn(section, values).map((step) => {
+            const error = errors[step.field] ?? null;
+            if (step.kind === "location") {
+              return (
+                <LocationSearch
+                  key={step.field}
+                  label="Areas you can travel to"
+                  value={(values.locations as SelectedLocation[] | undefined) ?? []}
+                  onChange={(value) => set("locations", value)}
+                  error={error}
+                />
+              );
+            }
+            if (step.kind === "documents") {
+              return (
+                <div key={step.field}>
+                  <FileUpload
+                    requiredTypes={documentTypes}
+                    existingTypes={uploaded}
+                    onChange={(value) => set("documents", value)}
+                  />
+                  {error ? (
+                    <p className="mt-3 font-medium text-bad-ink" role="alert" data-testid="error-documents">
+                      {error}
+                    </p>
+                  ) : null}
+                </div>
+              );
+            }
+            const question =
+              editing && step.field === "phone"
+                ? { ...step, help: "Leave empty to keep the number we have." }
+                : step.field === "teaching_experience_description"
+                  ? { ...step, kind: "longtext" }
+                  : step;
+            return (
+              <div key={step.field}>
+                <FieldControl question={question} value={values[step.field]} error={error} onChange={(value) => set(step.field, value)} />
+                {step.field === "phone" ? <SharePhone onPhone={(phone) => set("phone", phone)} /> : null}
+              </div>
+            );
+          })
         )}
       </div>
 
-      {error ? (
-        <p className="mt-2 text-sm text-amber-700" role="status">
-          {error}
-        </p>
-      ) : null}
-      {submitError ? (
-        <p className="mt-2 text-sm text-red-600" role="alert" data-testid="submit-error">
-          {submitError}
-        </p>
+      {store.submitError ? (
+        <div className="mt-6">
+          <Notice tone="bad" testId="submit-error">{store.submitError}</Notice>
+        </div>
       ) : null}
 
-      <div className="mt-6 flex gap-2">
-        {stepIndex > 0 ? (
-          <button
-            type="button"
-            className="rounded-lg border border-slate-300 px-4 py-2"
-            onClick={previousStep}
-          >
+      <div className="mt-8 flex flex-wrap items-center gap-3">
+        {section > 0 ? (
+          <button type="button" className="btn btn-secondary" onClick={() => go(section - 1)}>
             Back
           </button>
         ) : null}
-        {isReview ? (
-          <button
-            type="button"
-            className="flex-1 rounded-lg bg-tedor-500 px-4 py-2 text-white"
-            data-testid="submit-application"
-            onClick={() => void submit()}
-          >
-            Submit application
-          </button>
+        {review ? (
+          <MainAction
+            key="send"
+            final
+            testId="submit-application"
+            busy={submitting}
+            onPress={send}
+            label={editing ? (submitting ? "Saving…" : "Save profile") : submitting ? "Sending…" : "Send application"}
+          />
         ) : (
-          <button
-            type="button"
-            className="flex-1 rounded-lg bg-tedor-500 px-4 py-2 text-white"
-            data-testid="next-step"
-            onClick={nextStep}
-          >
-            {step?.optional ? "Skip" : "Next"}
-          </button>
+          <MainAction key="next" testId="next-step" label="Continue" onPress={next} />
         )}
+        {!editing ? (
+          <span className={store.error ? "text-bad-ink" : "text-muted"} role="status">
+            {store.error ? "Not saved. We will try again." : saving ? "Saving…" : store.savedAt ? "Answers saved" : ""}
+          </span>
+        ) : !review ? (
+          <button type="button" className="link" onClick={send} disabled={submitting}>
+            Save now
+          </button>
+        ) : null}
       </div>
     </div>
   );
 }
 
-/** The control for a step, chosen by its kind. */
-function StepControl({
-  step,
-  values,
-  error,
-  locations,
-  documentTypes,
-  existingDocuments,
-  onChange,
-  onDocumentsReady,
-}: {
-  step: TutorStep;
-  values: Record<string, unknown>;
-  error: string | null;
-  locations: SelectedLocation[];
-  documentTypes: string[];
-  existingDocuments: string[];
-  onChange: (value: unknown) => void;
-  onDocumentsReady: (ready: boolean) => void;
-}) {
-  const inputClass = "w-full rounded-lg border border-slate-300 px-3 py-2";
-
-  if (step.kind === "location") {
-    return (
-      <LocationSearch
-        value={locations}
-        onChange={onChange}
-        optional={false}
-        error={error}
-      />
-    );
+function shown(step: TutorStep, raw: unknown): string {
+  const label = (value: unknown) =>
+    step.options?.find((option) => option.value === String(value))?.label ?? String(value);
+  if (Array.isArray(raw)) {
+    return raw.map((item) => (item && typeof item === "object" ? (item as SelectedLocation).name : label(item))).join(", ");
   }
-
-  if (step.kind === "documents") {
-    return (
-      <div>
-        <FileUpload
-          requiredTypes={documentTypes}
-          existingTypes={existingDocuments}
-          onComplete={onDocumentsReady}
-          onChange={(documents: UploadedDocument[]) => onChange(documents)}
-        />
-        {/* The step-level error lives here rather than inside FileUpload:
-            without it, tapping Next on an incomplete upload step did nothing
-            visible at all, which reads to the tutor as a dead button. */}
-        {error ? (
-          <p
-            className="mt-3 rounded-lg bg-red-50 p-3 text-sm font-medium text-red-700"
-            role="alert"
-            data-testid="error-documents"
-          >
-            {error}
-          </p>
-        ) : null}
-      </div>
-    );
-  }
-
-  if (step.kind === "multiselect") {
-    return (
-      <fieldset>
-        <legend className="sr-only">{step.label}</legend>
-        <div className="grid grid-cols-2 gap-2">
-          {(step.options ?? []).map((option) => {
-            const selected = ((values[step.field] as string[]) ?? []).includes(option.value);
-            return (
-              <label
-                key={option.value}
-                className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${
-                  selected ? "border-tedor-500 bg-tedor-50" : "border-slate-200"
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  checked={selected}
-                  onChange={(event) => {
-                    const current = (values[step.field] as string[]) ?? [];
-                    onChange(
-                      event.target.checked
-                        ? [...current, option.value]
-                        : current.filter((item) => item !== option.value),
-                    );
-                  }}
-                />
-                <span>{option.label}</span>
-              </label>
-            );
-          })}
-        </div>
-        {error ? (
-          <p className="mt-2 text-sm text-red-600" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </fieldset>
-    );
-  }
-
-  if (step.kind === "choice" || step.kind === "english") {
-    return (
-      <fieldset>
-        <legend className="sr-only">{step.label}</legend>
-        <div className="grid gap-2">
-          {(step.options ?? []).map((option) => (
-            <label
-              key={option.value}
-              className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${
-                values[step.field] === option.value
-                  ? "border-tedor-500 bg-tedor-50"
-                  : "border-slate-200"
-              }`}
-            >
-              <input
-                type="radio"
-                name={step.field}
-                value={option.value}
-                checked={values[step.field] === option.value}
-                onChange={() => onChange(option.value)}
-              />
-              <span>{option.label}</span>
-            </label>
-          ))}
-        </div>
-        {error ? (
-          <p className="mt-2 text-sm text-red-600" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </fieldset>
-    );
-  }
-
-  const numeric = ["int", "year", "cgpa", "average", "max_score", "exam_score"].includes(
-    step.kind,
-  );
-  return (
-    <div>
-      <label className="mb-1 block text-sm font-medium" htmlFor={`field-${step.field}`}>
-        {step.label}
-      </label>
-      <input
-        id={`field-${step.field}`}
-        data-testid={`input-${step.field}`}
-        className={inputClass}
-        type={numeric ? "number" : step.kind === "phone" ? "tel" : "text"}
-        inputMode={numeric ? "decimal" : undefined}
-        step={step.kind === "cgpa" || step.kind === "exam_score" || step.kind === "average" ? "0.01" : "1"}
-        max={step.maximum}
-        value={(values[step.field] as string | number | undefined) ?? ""}
-        onChange={(event) => onChange(event.target.value)}
-      />
-      {error ? (
-        <p className="mt-1 text-sm text-red-600" role="alert" data-testid={`error-${step.field}`}>
-          {error}
-        </p>
-      ) : null}
-    </div>
-  );
+  return raw === undefined || raw === null || raw === "" ? "" : label(raw);
 }
 
-/** The review screen: every answer, one line each. */
-function ReviewSummary({
+function Review({
   values,
-  documentsReady,
+  documents,
+  editing,
+  onEdit,
 }: {
   values: Record<string, unknown>;
-  documentsReady: boolean;
+  documents: string;
+  editing: boolean;
+  onEdit: (section: number) => void;
 }) {
   return (
-    <div data-testid="review-summary">
-      <h1 className="mb-3 text-lg font-semibold">Check your answers</h1>
-      <dl className="space-y-2 text-sm">
-        {TUTOR_STEPS.filter((step) => step.kind !== "documents").map((step) => {
-          const raw = values[step.field];
-          const text = Array.isArray(raw) ? raw.join(", ") : (raw as string | undefined);
-          if (!text) return null;
-          return (
-            <div key={step.field} className="flex justify-between gap-4">
-              <dt className="text-slate-500">{step.label}</dt>
-              <dd className="text-right font-medium">{text}</dd>
-            </div>
-          );
-        })}
-        <div className="flex justify-between gap-4">
-          <dt className="text-slate-500">Academic documents</dt>
-          <dd className="text-right font-medium">
-            {documentsReady ? "Uploaded" : "Still missing"}
-          </dd>
-        </div>
-      </dl>
+    <div className="space-y-8" data-testid="review-summary">
+      {SECTIONS.map((section, index) => (
+        <section key={section.title}>
+          <div className="flex items-baseline justify-between pb-2">
+            <h2 className="text-xl font-bold">{section.title}</h2>
+            <button type="button" className="link" aria-label={`Change ${section.title}`} onClick={() => onEdit(index)}>
+              Change
+            </button>
+          </div>
+          <Facts
+            rows={questionsIn(index, values).map((step) => [
+              step.label,
+              step.kind === "documents"
+                ? documents
+                : shown(step, values[step.field]) ||
+                  (editing && step.field === "phone" ? "Unchanged" : step.optional ? "" : "Not answered"),
+            ])}
+          />
+        </section>
+      ))}
     </div>
   );
 }

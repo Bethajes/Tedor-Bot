@@ -5,8 +5,10 @@ API. The bot runs the whole business: tutor onboarding, document collection, ver
 parent/student tutor requests, customer support and admin operations. The REST API exposes
 verified tutor data to the main Tedor Tutors website.
 
-* **Telegram** is the document and file archive.
-* **SQLite** stores only structured metadata plus Telegram references (message IDs, file IDs).
+* The **website** (`mini-app/`) is served by the same process, for families, tutors and admins. See [WEBAPP.md](WEBAPP.md).
+* A **Telegram channel is the database**: with `DATABASE_CHANNEL_ID` set, the data lives there and the
+  local SQLite file is only a working copy. See [WEBAPP.md](WEBAPP.md#the-telegram-channel-as-the-database).
+* **Telegram** is also the document and file archive.
 * The **REST API** is the only integration point with the website — the two systems never
   share a database.
 

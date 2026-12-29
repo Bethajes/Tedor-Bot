@@ -1,160 +1,191 @@
 /**
- * The web login, for the Mini App opened outside Telegram.
+ * Signing in from an ordinary browser.
  *
- * Inside Telegram there is nothing to log into: the signed Init Data identifies
- * the user. In a plain browser the app asks for the phone number already on the
- * tutor's application, the bot sends a one-time code, and the code buys a
- * short-lived token for this tab only (Requirements 2.5, 2.6).
- *
- * The phone number is never used to *create* access: it must match an
- * application already on file, so this cannot be used to probe who has applied.
+ * "Continue with Telegram" works for everyone, including people we have never
+ * met: the bot asks them to approve, and this page waits for the answer. The
+ * phone code remains for people already on file whose Telegram is on another
+ * device.
  */
 
-import { useEffect, useState } from "react";
-
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import api from "../api/client";
-import { setWebToken, hasInitData } from "../api/telegram";
+import { hasInitData, setWebToken } from "../api/telegram";
+import Logo from "../components/Logo";
+import { Field, Notice } from "../components/ui";
+import { errorText } from "../lib/useApi";
 
-export interface LoginPageProps {
-  /** Where to go after a successful login (from `#next=`). */
-  next?: string;
+const POLL_MS = 2000;
+
+/** The hash to open afterwards. Only ever a page of this site. */
+export function destination(next?: string): string {
+  const hash = (next ?? "").split("#").pop() ?? "";
+  return hash.startsWith("screen=") && !hash.startsWith("screen=login") ? `#${hash}` : "#screen=me";
 }
 
-export default function LoginPage({ next }: LoginPageProps) {
+interface Attempt {
+  url: string;
+  poll_token: string;
+  match_code: string;
+}
+
+export default function LoginPage({ next }: { next?: string }) {
+  const [attempt, setAttempt] = useState<Attempt | null>(null);
+  const [starting, setStarting] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const done = useRef(false);
+
+  const finish = useCallback(
+    (token: string) => {
+      done.current = true;
+      setWebToken(token);
+      window.location.hash = destination(next);
+    },
+    [next],
+  );
+
+  const begin = useCallback(async () => {
+    setStarting(true);
+    setError(null);
+    try {
+      setAttempt(await api.post<Attempt>("/miniapp/auth/telegram/start"));
+    } catch (caught) {
+      setAttempt(null);
+      setError(errorText(caught));
+    } finally {
+      setStarting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    // Opened from Telegram: already signed in, so carry straight on.
+    if (hasInitData()) window.location.hash = destination(next);
+    else void begin();
+  }, [next, begin]);
+
+  useEffect(() => {
+    if (!attempt) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let stopped = false;
+    const poll = async () => {
+      try {
+        const answer = await api.post<{ status: string; access_token?: string }>(
+          "/miniapp/auth/telegram/poll",
+          { poll_token: attempt.poll_token },
+        );
+        if (stopped || done.current) return;
+        if (answer.access_token) return finish(answer.access_token);
+        if (answer.status === "expired") {
+          setAttempt(null);
+          setError("That sign-in was cancelled or ran out of time. Start again when you are ready.");
+          return;
+        }
+      } catch {
+        /* a dropped connection: keep waiting */
+      }
+      if (!stopped) timer = setTimeout(() => void poll(), POLL_MS);
+    };
+    timer = setTimeout(() => void poll(), POLL_MS);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [attempt, finish]);
+
+  return (
+    <div className="wrap max-w-xl pt-8 sm:pt-12" data-testid="login-page">
+      <Logo className="mb-6 h-16" />
+      <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Sign in with Telegram</h1>
+      <p className="mt-2 text-lg text-muted">
+        No password, and no account to create. Telegram is also where we will answer you.
+      </p>
+
+      {attempt ? (
+        <div className="mt-8">
+          <a className="btn btn-primary w-full text-lg" href={attempt.url} target="_blank" rel="noreferrer" data-testid="telegram-login">
+            Continue with Telegram
+          </a>
+          <p className="mt-5">
+            Press Start in the chat that opens, check it shows this number, then press Sign in.
+          </p>
+          <p className="mt-3 text-5xl font-bold tabular-nums" data-testid="match-code">
+            {attempt.match_code}
+          </p>
+          <p className="mt-3 text-muted" role="status">
+            This page continues by itself once you approve.
+          </p>
+        </div>
+      ) : null}
+      {starting && !attempt ? <p className="mt-8 text-muted">Preparing sign-in…</p> : null}
+      {error ? (
+        <div className="mt-8">
+          <Notice tone="bad">{error}</Notice>
+          <button type="button" className="btn btn-primary mt-4" onClick={() => void begin()}>
+            Start again
+          </button>
+        </div>
+      ) : null}
+
+      <details className="mt-10 border-t border-rule pt-5">
+        <summary className="cursor-pointer font-semibold">Use a code sent to my Telegram instead</summary>
+        <PhoneLogin onToken={finish} />
+      </details>
+    </div>
+  );
+}
+
+function PhoneLogin({ onToken }: { onToken: (token: string) => void }) {
   const [phone, setPhone] = useState("");
   const [code, setCode] = useState("");
-  const [stage, setStage] = useState<"phone" | "code">("phone");
-  const [message, setMessage] = useState<string | null>(null);
+  const [sent, setSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Opened from Telegram: there is nothing to sign in to, so send the visitor
-  // on to the screen the link was for. Done in an effect, never during render.
-  useEffect(() => {
-    if (!hasInitData()) return;
-    window.location.hash = next ? `#${next.replace(/^#/, "")}` : "#screen=tutor";
-  }, [next]);
-
-  const requestCode = async () => {
-    setBusy(true);
-    setError(null);
-    setMessage(null);
-    try {
-      const result = await api.post<{ delivered: boolean; dev_code?: string }>(
-        "/miniapp/auth/code",
-        { phone: phone.trim() },
-      );
-      setStage("code");
-      setMessage(
-        result.delivered
-          ? "We sent a one-time code to your Telegram chat."
-          : "We created a one-time code. Enter it below.",
-      );
-    } catch {
-      // The API answers the same way for an unknown number, so a wrong phone
-      // cannot be distinguished from an empty database here.
-      setError(
-        "We could not send a code to that number. Check it and try again.",
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const verify = async () => {
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const result = await api.post<{ access_token: string }>(
-        "/miniapp/auth/verify",
-        { phone: phone.trim(), code: code.trim() },
-      );
-      setWebToken(result.access_token);
-      // The token lives in sessionStorage; the app re-reads it on every request.
-      window.location.hash = next ? `#${next.replace(/^#/, "")}` : "#screen=tutor";
-    } catch {
-      setError("That code did not work. Request a new one and try again.");
+      if (!sent) {
+        await api.post("/miniapp/auth/code", { phone: phone.trim() });
+        setSent(true);
+      } else {
+        const result = await api.post<{ access_token: string }>("/miniapp/auth/verify", {
+          phone: phone.trim(),
+          code: code.trim(),
+        });
+        onToken(result.access_token);
+      }
+    } catch (caught) {
+      setError(errorText(caught));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="p-4" data-testid="login-page">
-      <h1 className="mb-1 text-lg font-semibold">Sign in to Tedor Tutors</h1>
-      <p className="mb-4 text-sm text-slate-600">
-        Use the phone number on your application. We will send a one-time code to
-        your Telegram chat.
-      </p>
-
-      <label className="mb-1 block text-sm font-medium" htmlFor="login-phone">
-        Phone number
-      </label>
-      <input
-        id="login-phone"
-        data-testid="login-phone"
-        className="mb-3 w-full rounded-lg border border-slate-300 px-3 py-2"
-        type="tel"
-        value={phone}
-        placeholder="+251911234567"
-        onChange={(event) => setPhone(event.target.value)}
-      />
-
-      {stage === "phone" ? (
-        <button
-          type="button"
-          className="w-full rounded-lg bg-tedor-500 px-4 py-2 text-white disabled:opacity-50"
-          data-testid="request-code"
-          disabled={busy || phone.trim().length < 5}
-          onClick={() => void requestCode()}
-        >
-          {busy ? "Sending…" : "Send me a code"}
+    <form className="mt-4 space-y-4" onSubmit={(event) => void submit(event)}>
+      <Field label="Phone number" help="The one on your application or tutor request." error={sent ? null : error}>
+        {(props) => (
+          <input {...props} data-testid="login-phone" className="control" type="tel" autoComplete="tel" value={phone} disabled={sent} placeholder="0911 234 567" onChange={(e) => setPhone(e.target.value)} />
+        )}
+      </Field>
+      {sent ? (
+        <Field label="6-digit code" help="We sent it to your Telegram chat with our bot." error={error}>
+          {(props) => (
+            <input {...props} data-testid="login-code" className="control" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={code} onChange={(e) => setCode(e.target.value)} />
+          )}
+        </Field>
+      ) : null}
+      <div className="flex flex-wrap gap-3">
+        <button type="submit" className="btn btn-secondary" data-testid={sent ? "verify-code" : "request-code"} disabled={busy || (sent ? code.trim().length < 6 : phone.trim().length < 5)}>
+          {sent ? (busy ? "Checking…" : "Sign in") : busy ? "Sending…" : "Send me a code"}
         </button>
-      ) : (
-        <>
-          <label className="mb-1 block text-sm font-medium" htmlFor="login-code">
-            One-time code
-          </label>
-          <input
-            id="login-code"
-            data-testid="login-code"
-            className="mb-3 w-full rounded-lg border border-slate-300 px-3 py-2"
-            inputMode="numeric"
-            maxLength={6}
-            value={code}
-            onChange={(event) => setCode(event.target.value)}
-          />
-          <div className="flex gap-2">
-            <button
-              type="button"
-              className="flex-1 rounded-lg bg-tedor-500 px-4 py-2 text-white disabled:opacity-50"
-              data-testid="verify-code"
-              disabled={busy || code.trim().length < 4}
-              onClick={() => void verify()}
-            >
-              {busy ? "Checking…" : "Sign in"}
-            </button>
-            <button
-              type="button"
-              className="rounded-lg border border-slate-300 px-4 py-2"
-              onClick={() => setStage("phone")}
-            >
-              Change
-            </button>
-          </div>
-        </>
-      )}
-
-      {message ? (
-        <p className="mt-3 text-sm text-slate-600" data-testid="login-message">
-          {message}
-        </p>
-      ) : null}
-      {error ? (
-        <p className="mt-3 text-sm text-red-600" role="alert" data-testid="login-error">
-          {error}
-        </p>
-      ) : null}
-    </div>
+        {sent ? (
+          <button type="button" className="link" onClick={() => { setSent(false); setCode(""); setError(null); }}>
+            Use another number
+          </button>
+        ) : null}
+      </div>
+    </form>
   );
 }

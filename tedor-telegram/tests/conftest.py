@@ -89,6 +89,9 @@ class FakeBot:
         )
         return message
 
+    async def edit_message_reply_markup(self, **kwargs: Any) -> None:
+        self._maybe_fail()
+
     async def send_message(self, *, chat_id: int, text: str, **kwargs: Any) -> FakeMessage:
         self._maybe_fail()
         self._next_message_id += 1
