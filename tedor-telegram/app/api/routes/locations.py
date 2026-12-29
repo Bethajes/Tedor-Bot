@@ -25,6 +25,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.api.auth import require_api_secret_or_telegram_user
+from app.api.client_ip import client_ip
 from app.api.schemas import LocationRegistrationRequest
 from app.config import settings
 from app.database import get_db
@@ -45,21 +46,8 @@ Secret = Annotated[bool, Depends(require_api_secret_or_telegram_user)]
 MAX_QUERY_LENGTH = 120
 
 
-def _client_key(request: Request) -> str:
-    """The rate-limit key for a request.
-
-    The forwarded address is honoured because the deployment terminates TLS in
-    front of this app, so ``request.client`` would otherwise name the proxy and
-    collapse every caller into one bucket.
-    """
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
-
-
 def _enforce_limit(request: Request, scope: str, limit: int, window: int) -> None:
-    verdict = rate_limit.allow(scope, _client_key(request), limit=limit, window=window)
+    verdict = rate_limit.allow(scope, client_ip(request), limit=limit, window=window)
     if not verdict.allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -124,6 +112,12 @@ async def search_locations(
     return {
         "query": query,
         "known": _location_payload(known) if known is not None else None,
+        # Every partial match in our own directory. ``known`` needs the whole
+        # name, so typing "Bol" used to offer nothing without a geocoding key.
+        "registry": [
+            _location_payload(row)
+            for row in location_registry_service.search_locations(session, query, limit=limit)
+        ],
         "suggestions": suggestions,
         "error": error,
     }

@@ -26,7 +26,8 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.bot.mini_app import web_app_button
+from app.bot.mini_app import direct_link, web_app_button
+from app.config import settings
 from app.enums import JobApplicationStatus
 
 #: Namespace for the private-chat callbacks.
@@ -126,9 +127,17 @@ def job_apply_keyboard(job_reference: str, username: str) -> InlineKeyboardMarku
     for anyone who has already started the bot.
     """
     if username:
-        return InlineKeyboardMarkup(
-            [[InlineKeyboardButton(BTN_APPLY, url=deep_link(username, job_reference))]]
-        )
+        rows = [[InlineKeyboardButton(BTN_APPLY, url=deep_link(username, job_reference))]]
+        if settings.mini_app_url and settings.mini_app_direct_links:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "📱 See this job in the app",
+                        url=direct_link(username, f"job_{job_reference}"),
+                    )
+                ]
+            )
+        return InlineKeyboardMarkup(rows)
     return InlineKeyboardMarkup(
         [
             [

@@ -9,7 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, api, apiFetch } from "./client";
+import { api } from "./client";
 import {
   authHeaders,
   clearWebToken,
@@ -106,22 +106,19 @@ describe("attaching credentials", () => {
 });
 
 describe("refusing to load data without a credential", () => {
-  it("redirects to the login page instead of calling the API", async () => {
-    await expect(apiFetch("/miniapp/tutor/draft")).rejects.toBeInstanceOf(ApiError);
-
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(assign).toHaveBeenCalled();
-    expect(String(assign.mock.calls[0][0])).toContain("/login");
+  it("opens the login page instead of calling the API", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(api.get("/miniapp/tutor/profile")).rejects.toMatchObject({ status: 401 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(window.location.hash).toContain("screen=login");
   });
 
-  it("preserves the screen in the redirect, so login returns there", () => {
+  it("remembers the page, so login returns there", () => {
     window.location.hash = "#screen=job&ref=JOB-000123";
     redirectToLogin();
-
-    const target = String(assign.mock.calls[0][0]);
-    expect(target).toContain("/login");
-    expect(decodeURIComponent(target)).toContain("screen=job");
-    expect(decodeURIComponent(target)).toContain("JOB-000123");
+    const next = new URLSearchParams(window.location.hash.slice(1)).get("next");
+    expect(next).toBe("screen=job&ref=JOB-000123");
   });
 
   it("still allows the login endpoints themselves", async () => {

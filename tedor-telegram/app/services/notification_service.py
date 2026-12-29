@@ -63,6 +63,11 @@ async def _safe_send(bot: Bot | None, chat_id: int | None, text: str, **kwargs: 
         return False
 
 
+async def send_text(bot: Bot | None, chat_id: int | None, text: str) -> bool:
+    """Send one HTML message; ``False`` when it did not arrive."""
+    return await _safe_send(bot, chat_id, text, parse_mode=ParseMode.HTML)
+
+
 async def notify_admin_new_tutor(
     bot: Bot | None, tutor: Tutor, storage_chat_id: int | None = None
 ) -> bool:
@@ -74,10 +79,10 @@ async def notify_admin_new_tutor(
     text = (
         "🆕 <b>New tutor application</b>\n\n"
         f"TDR ID: <code>{tutor.public_tutor_id}</code>\n"
-        f"Name: {tutor.name}\n"
-        f"Display name: {tutor.display_name}\n"
-        f"Subjects: {', '.join(tutor.subject_list) or '—'}\n"
-        f"Country: {tutor.country} ({tutor.city})\n"
+        f"Name: {_escape(tutor.name)}\n"
+        f"Display name: {_escape(tutor.display_name)}\n"
+        f"Subjects: {_escape(', '.join(tutor.subject_list) or '—')}\n"
+        f"Country: {_escape(tutor.country)} ({_escape(tutor.city)})\n"
         f"Teaching mode: {tutor.teaching_mode}\n"
         f"Rate: {rate}\n"
         f"Status: {tutor.status}"
@@ -116,7 +121,7 @@ async def notify_tutor_rejected(
         f"Your application ({tutor.public_tutor_id}) could not be approved at this time."
     )
     if reason:
-        text += f"\n\nReason: {reason}"
+        text += f"\n\nReason: {_escape(reason)}"
     text += "\n\nYou are welcome to apply again later."
     sent = await _safe_send(bot, tutor.telegram_user_id, text, parse_mode=ParseMode.HTML)
     if sent:
@@ -137,7 +142,7 @@ async def request_more_info(bot: Bot | None, tutor: Tutor, message: str) -> bool
     """Requirement 5.4: send the admin's message to the tutor."""
     text = (
         "📩 <b>Tedor Tutors needs more information</b>\n\n"
-        f"{message}\n\n"
+        f"{_escape(message)}\n\n"
         f"Reference: <code>{tutor.public_tutor_id}</code>\n"
         "Reply to this message and your answer goes straight to our team."
     )
@@ -159,8 +164,8 @@ async def notify_support_ticket(
         "🛠 <b>New support ticket</b>\n\n"
         f"Ticket: <code>{ticket.public_ticket_id}</code>\n"
         f"Category: {ticket.category}\n"
-        f"From: {ticket.telegram_user_fullname or ticket.username or 'unknown'}\n\n"
-        f"{ticket.message}"
+        f"From: {_escape(ticket.telegram_user_fullname or ticket.username or 'unknown')}\n\n"
+        f"{_escape(ticket.message)}"
     )
     sent = await _safe_send(
         bot,
@@ -181,10 +186,10 @@ async def notify_admin_tutor_selected(
     text = (
         "🙋 <b>Student tutor selection</b>\n\n"
         f"Request: <code>{request.public_request_id}</code>\n"
-        f"Parent: {request.parent_name}\n"
-        f"Student: {request.student_name}\n"
-        f"Subject: {request.subject}\n"
-        f"Selected tutor: {tutor.public_tutor_id} — {tutor.display_name}"
+        f"Parent: {_escape(request.parent_name)}\n"
+        f"Student: {_escape(request.student_name)}\n"
+        f"Subject: {_escape(request.subject)}\n"
+        f"Selected tutor: {tutor.public_tutor_id} — {_escape(tutor.display_name)}"
     )
     return await _safe_send(bot, admin_chat_id(), text, parse_mode=ParseMode.HTML)
 
@@ -198,10 +203,10 @@ async def notify_admin_student_request(
     text = (
         "🔎 <b>New tutor request</b>\n\n"
         f"Request: <code>{request.public_request_id}</code>\n"
-        f"Parent: {request.parent_name}\n"
-        f"Country: {request.country}\n"
-        f"Subject: {request.subject}\n"
-        f"Level: {request.education_level}\n"
+        f"Parent: {_escape(request.parent_name)}\n"
+        f"Country: {_escape(request.country)}\n"
+        f"Subject: {_escape(request.subject)}\n"
+        f"Level: {_escape(request.education_level)}\n"
         f"Mode: {request.mode}\n"
         f"Budget: {budget}"
     )
@@ -267,7 +272,7 @@ async def notify_admin_new_tutor_match(
     text = (
         "🆕 <b>New strong tutor match found</b>\n\n"
         f"Job: <code>{post.public_post_id}</code> — {post.student_level} {post.subjects}\n"
-        f"Tutor: <code>{tutor.public_tutor_id}</code> — {tutor.display_name}\n"
+        f"Tutor: <code>{tutor.public_tutor_id}</code> — {_escape(tutor.display_name)}\n"
         f"Score: <b>{percentage}%</b>"
     )
     return await _safe_send(

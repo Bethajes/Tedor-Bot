@@ -64,8 +64,8 @@ const EDUCATION_LEVELS: StepOption[] = [
 ];
 
 const ACADEMIC_STREAMS: StepOption[] = [
-  { value: "NATURAL", label: "🧪 Natural Sciences" },
-  { value: "SOCIAL", label: "🌍 Social Sciences" },
+  { value: "NATURAL", label: "Natural Sciences" },
+  { value: "SOCIAL", label: "Social Sciences" },
 ];
 
 /** Mirrors `app.bot.options.ETH_GRADES`. */

@@ -3,13 +3,21 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <!-- The Telegram WebApp SDK. It is what populates window.Telegram.WebApp
-         (and therefore the Init Data every API request is signed with). -->
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <meta name="theme-color" content="#ffffff" />
+    <meta
+      name="description"
+      content="Find a verified home or online tutor in Ethiopia, or apply to teach with Tedor Tutors."
+    />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <!-- Loaded only when Telegram opened the page (see src/api/telegram.ts), so
+         a browser visitor is never blocked by a network that filters Telegram. -->
     <title>Tedor Tutors</title>
   </head>
   <body>
     <div id="root"></div>
+    <noscript>Tedor Tutors needs JavaScript. Please turn it on and reload.</noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

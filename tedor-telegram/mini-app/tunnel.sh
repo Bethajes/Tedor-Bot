@@ -15,7 +15,7 @@ set -euo pipefail
 
 PORT=5180
 CLOUDFLARED="${CLOUDFLARED:-$HOME/.local/bin/cloudflared}"
-LOG=/tmp/opencode/cloudflared.log
+LOG="${TMPDIR:-/tmp}/tedor-cloudflared.log"
 
 # --- check the dev server is actually up on that port ------------------------
 if ! curl -sf -o /dev/null "http://localhost:${PORT}/"; then

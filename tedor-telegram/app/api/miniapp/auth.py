@@ -31,6 +31,10 @@ from fastapi import Header, HTTPException, status
 from app.config import settings
 
 
+#: How long a signed Init Data string is accepted after Telegram issued it.
+INIT_DATA_MAX_AGE_SECONDS = 24 * 3600
+
+
 class AuthError(Exception):
     """Raised when Init Data validation fails."""
 
@@ -99,6 +103,12 @@ def validate_init_data(init_data: str, bot_token: str) -> dict:
     if not hashes_match:
         raise AuthError("Init Data hash mismatch")
 
+    # A signature never expires by itself, so without this a header copied once
+    # would sign that person in forever.
+    auth_date = params.get("auth_date", "")
+    if auth_date.isdigit() and time.time() - int(auth_date) > INIT_DATA_MAX_AGE_SECONDS:
+        raise AuthError("Init Data has expired")
+
     # Extract and parse the user JSON
     user_json = params.get("user")
     if not user_json:
@@ -163,9 +173,13 @@ def get_current_telegram_user(
 # Web login tokens (the non-Telegram browser)
 # ---------------------------------------------------------------------------
 
-#: How long a web-login token stays usable. Deliberately short: the browser
-#: fallback is for filling in a form, not for a session that lives for days.
-WEB_TOKEN_TTL_SECONDS = 3600
+#: How long a web-login token stays usable: long enough to finish a long form
+#: and come back the same day. Tokens cannot be revoked, so no longer than that.
+WEB_TOKEN_TTL_SECONDS = 24 * 3600
+
+#: The value ``.env.example`` once shipped with. It is public, so a deployment
+#: that never changed it would accept tokens anybody can sign.
+_PLACEHOLDER_SECRET_PREFIX = "change-me"
 
 
 def _web_token_secret() -> str:
@@ -180,12 +194,14 @@ def _web_token_secret() -> str:
         settings.api_secret,
         settings.bot_token,
     ):
-        if candidate:
+        if candidate and not str(candidate).startswith(_PLACEHOLDER_SECRET_PREFIX):
             return str(candidate)
     return ""
 
 
-def create_web_token(telegram_user_id: int, ttl_seconds: int | None = None) -> str:
+def create_web_token(
+    telegram_user_id: int, ttl_seconds: int | None = None, name: str = ""
+) -> str:
     """Mint a short-lived JWT carrying the caller's ``telegram_user_id``.
 
     The claim name matches the one Init Data yields, which is the whole point:
@@ -201,6 +217,8 @@ def create_web_token(telegram_user_id: int, ttl_seconds: int | None = None) -> s
         "exp": now + int(ttl_seconds if ttl_seconds is not None else WEB_TOKEN_TTL_SECONDS),
         "iss": "tedor-mini-app",
     }
+    if name:
+        payload["name"] = name
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
@@ -218,7 +236,9 @@ def user_from_web_token(token: str) -> TelegramUser | None:
         claims = jwt.decode(
             token, secret, algorithms=["HS256"], options={"require": ["telegram_user_id", "exp"]}
         )
-        return TelegramUser(id=int(claims["telegram_user_id"]))
+        return TelegramUser(
+            id=int(claims["telegram_user_id"]), first_name=str(claims.get("name") or "")
+        )
     except Exception:
         return None
 

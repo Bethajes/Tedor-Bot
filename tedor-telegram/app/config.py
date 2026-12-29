@@ -50,6 +50,26 @@ class Settings(BaseSettings):
 
     database_url: str = Field(default="sqlite:///data/tutor_index.db", alias="DATABASE_URL")
 
+    # ------------------------------------------------------------------
+    # Telegram channel as the database (app.services.channel_database)
+    # ------------------------------------------------------------------
+    #: Private channel holding the database as its pinned message. Empty keeps
+    #: the data in the local SQLite file only.
+    database_channel_id: int = Field(default=0, alias="DATABASE_CHANNEL_ID")
+    #: How long after a change the channel copy is refreshed. Telegram allows
+    #: roughly 20 channel messages a minute, so going below 5 gains nothing.
+    database_channel_interval_seconds: float = Field(
+        default=5.0, ge=1.0, alias="DATABASE_CHANNEL_INTERVAL_SECONDS"
+    )
+    #: Permit a first start when the channel has some other pinned message.
+    database_channel_allow_empty: bool = Field(
+        default=False, alias="DATABASE_CHANNEL_ALLOW_EMPTY"
+    )
+
+    #: Reverse proxies in front of this app (Render, Railway and nginx: 1).
+    #: Decides which X-Forwarded-For entry is believed when rate limiting.
+    trusted_proxy_count: int = Field(default=1, ge=0, alias="TRUSTED_PROXY_COUNT")
+
     website_url: str = Field(default="https://tedortutors.com", alias="WEBSITE_URL")
     etb_per_usd: float = Field(default=130.0, alias="ETB_PER_USD")
 
@@ -169,6 +189,10 @@ class Settings(BaseSettings):
     # Mini App
     # ------------------------------------------------------------------
     mini_app_url: str = Field(default="", alias="MINI_APP_URL")
+    #: Add "See this job in the app" under published job posts. Needs the Main
+    #: Mini App switched on in BotFather, or the link opens only the chat; that
+    #: cannot be detected from here, so it is off until someone says so.
+    mini_app_direct_links: bool = Field(default=False, alias="MINI_APP_DIRECT_LINKS")
     #: Signing secret for the web-login JWT (the non-Telegram browser). When it
     #: is empty the web login is disabled rather than signed with a default —
     #: a shared fallback would let anyone mint a token for any Telegram user.
@@ -178,6 +202,10 @@ class Settings(BaseSettings):
     #: How many login codes may be outstanding for one phone number, per hour.
     #: Without this, the codes endpoint is a free SMS/telegram spammable API.
     mini_app_code_rate_limit: int = Field(default=3, alias="MINI_APP_CODE_RATE_LIMIT")
+    #: Sign-in attempts (Telegram links, or codes typed in) per address per window.
+    mini_app_link_rate_limit: int = Field(default=30, alias="MINI_APP_LINK_RATE_LIMIT")
+    #: Wrong codes tolerated before a login code is thrown away.
+    mini_app_code_max_attempts: int = Field(default=5, alias="MINI_APP_CODE_MAX_ATTEMPTS")
     mini_app_code_rate_window: int = Field(default=3600, alias="MINI_APP_CODE_RATE_WINDOW")
     #: Local development only: returns the one-time code in the API response,
     #: because there is no bot running to deliver it. Leave unset in production.

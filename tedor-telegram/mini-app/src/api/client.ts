@@ -14,20 +14,36 @@
 import {
   API_BASE,
   authHeaders,
+  clearWebToken,
   hasCredentials,
+  hasInitData,
   redirectToLogin,
 } from "./telegram";
+
+/**
+ * The sentence the server wrote for the person, out of FastAPI's
+ * ``{"detail": …}``. Without this every rejected form said "Request failed with
+ * status 422" and nobody could tell which answer to fix.
+ */
+function messageFrom(status: number, body: unknown): string {
+  const detail =
+    body && typeof body === "object" && "detail" in body
+      ? (body as { detail: unknown }).detail
+      : body;
+  if (typeof detail === "string" && detail && detail.length < 300 && !detail.startsWith("<")) {
+    return detail;
+  }
+  if (status === 429) return "Too many tries. Wait a few minutes and try again.";
+  if (status >= 500) return "The server had a problem. Try again in a moment.";
+  return `Request failed with status ${status}`;
+}
 
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: unknown;
 
   constructor(status: number, detail: unknown) {
-    super(
-      typeof detail === "string"
-        ? detail
-        : `Request failed with status ${status}`,
-    );
+    super(messageFrom(status, detail));
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
@@ -48,7 +64,7 @@ function isPublicPath(path: string): boolean {
   // form is accepted too so a caller may spell out the prefix.
   return (
     path.includes("/auth/") ||
-    path.startsWith("/locations/search") ||
+    path.startsWith("/public/") ||
     path.startsWith("/health")
   );
 }
@@ -102,12 +118,28 @@ export async function apiFetch<T = unknown>(
     body = JSON.stringify(options.body);
   }
 
-  const response = await fetch(buildUrl(path), {
-    method: options.method ?? "GET",
-    headers,
-    body,
-    signal: options.signal,
-  });
+  let response: Response;
+  try {
+    response = await fetch(buildUrl(path), {
+      method: options.method ?? "GET",
+      headers,
+      body,
+      signal: options.signal,
+    });
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    throw new ApiError(0, "No connection. Check your internet and try again.");
+  }
+
+  if (response.status === 401 && !isPublicPath(path)) {
+    if (hasInitData()) {
+      throw new ApiError(401, "This session has ended. Close this window and open it again from Telegram.");
+    }
+    // The day-long session ran out: sign in again and come back here.
+    clearWebToken();
+    redirectToLogin();
+    throw new ApiError(401, "Please sign in again.");
+  }
 
   const payload = await parseBody(response);
   if (!response.ok) {
@@ -121,6 +153,14 @@ export const api = {
     apiFetch<T>(path, { signal }),
   post: <T = unknown>(path: string, body?: unknown, signal?: AbortSignal) =>
     apiFetch<T>(path, { method: "POST", body, signal }),
+  patch: <T = unknown>(path: string, body?: unknown) =>
+    apiFetch<T>(path, { method: "PATCH", body }),
+  /** A file behind sign-in, which a plain link could not fetch. */
+  blob: async (path: string): Promise<Blob> => {
+    const response = await fetch(buildUrl(path), { headers: authHeaders() });
+    if (!response.ok) throw new ApiError(response.status, await parseBody(response));
+    return response.blob();
+  },
   postForm: <T = unknown>(path: string, form: FormData, signal?: AbortSignal) =>
     apiFetch<T>(path, { method: "POST", body: form, signal }),
 };

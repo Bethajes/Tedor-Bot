@@ -13,7 +13,7 @@ Requirements: 1.1, 1.2, 1.3, 1.4
 
 from __future__ import annotations
 
-from telegram import InlineKeyboardButton, WebAppInfo
+from telegram import InlineKeyboardButton, MenuButtonWebApp, WebAppInfo
 
 from app.config import settings
 
@@ -48,4 +48,26 @@ def web_app_button(
     return InlineKeyboardButton(text, web_app=WebAppInfo(url=url))
 
 
-__all__ = ["mini_app_url", "web_app_button"]
+def direct_link(username: str, start_param: str = "") -> str:
+    """A ``t.me`` link that opens the Mini App from any chat or channel.
+
+    WebApp buttons only work in a private chat with the bot, so this is what a
+    channel post or a shared message has to use. ``start_param`` may hold
+    letters, digits, ``_`` and ``-``; the app reads it in ``startRoute``.
+    """
+    base = f"https://t.me/{username.lstrip('@')}?startapp"
+    return f"{base}={start_param}" if start_param else base
+
+
+def menu_button() -> MenuButtonWebApp | None:
+    """The button beside the message box, or ``None`` when it cannot work.
+
+    Telegram refuses anything but HTTPS here.
+    """
+    url = mini_app_url("home")
+    if url is None or not url.startswith("https://"):
+        return None
+    return MenuButtonWebApp(text="Open Tedor", web_app=WebAppInfo(url=url))
+
+
+__all__ = ["direct_link", "menu_button", "mini_app_url", "web_app_button"]

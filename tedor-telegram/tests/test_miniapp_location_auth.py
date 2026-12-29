@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 import urllib.parse
 from typing import Any
 
@@ -29,10 +30,13 @@ from sqlalchemy.orm import Session
 BOT_TOKEN = "123456789:TESTTOKENTESTTOKENTESTTOKENTEST"
 
 
+AUTH_DATE = str(int(time.time()))
+
+
 def signed_init_data(user_id: int, **extra: str) -> str:
     """Build Init Data Telegram would have signed for this user."""
     params = {
-        "auth_date": "1700000000",
+        "auth_date": AUTH_DATE,
         "query_id": "AAE-test",
         "user": json.dumps({"id": user_id, "first_name": "Abebe"}),
         **extra,
@@ -93,7 +97,7 @@ def test_no_credential_is_refused(search_app: FastAPI, db: Session) -> None:
 
 
 def test_a_tampered_init_data_is_refused(search_app: FastAPI, db: Session) -> None:
-    init_data = signed_init_data(555).replace("auth_date=1700000000", "auth_date=1700000001")
+    init_data = signed_init_data(555).replace(f"auth_date={AUTH_DATE}", f"auth_date={int(AUTH_DATE) + 1}")
 
     with TestClient(search_app) as client:
         response = client.get(

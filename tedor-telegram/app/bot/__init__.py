@@ -28,10 +28,12 @@ from app.bot.handlers.location_channel import build_channel_post_handlers
 from app.bot.handlers.matching import build_match_handlers
 from app.bot.handlers.tutor_onboarding import build_conversation as build_ethiopian_conversation
 from app.bot.handlers.start import (
+    app_command,
     cancel,
     help_command,
     id_command,
     menu_callback,
+    save_shared_contact,
     start,
     support_command,
     unknown_message,
@@ -40,6 +42,8 @@ from app.bot.handlers.start import (
 from app.bot.handlers.student import build_student_conversation
 from app.bot.handlers.support import build_support_conversation
 from app.bot.handlers.tutor import build_tutor_conversation
+from app.bot.handlers.web_login import build_web_login_handlers
+from app.bot.mini_app import menu_button
 from app.config import settings
 from app.database import init_db
 from app.logging_config import configure_logging
@@ -78,6 +82,10 @@ def build_application() -> Application:
     for handler in build_channel_post_handlers():
         application.add_handler(handler)
 
+    # Website sign-in, ahead of the conversations so it works during a form.
+    for handler in build_web_login_handlers():
+        application.add_handler(handler)
+
     # Group 0 — conversations. Order matters: the new Ethiopian onboarding flow
     # is registered first so its ``menu:become_tutor_ethiopia`` entry point
     # clearly owns the primary "Become a Tutor" button. The legacy 26-step
@@ -104,8 +112,16 @@ def build_application() -> Application:
     application.add_handler(build_location_review_conversation())
     application.add_handler(build_admin_conversation())
 
+    # Group -1 — runs as well as, not instead of, whatever else wants the message.
+    application.add_handler(
+        MessageHandler(filters.CONTACT & filters.ChatType.PRIVATE, save_shared_contact), group=-1
+    )
+
     # Group 1 — commands and global navigation.
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(
+        CommandHandler("app", app_command, filters=filters.ChatType.PRIVATE)
+    )
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("id", id_command))
     application.add_handler(CommandHandler("cancel", cancel))
@@ -142,7 +158,23 @@ def build_application() -> Application:
 async def _init_database(application: Application) -> None:
     init_db()
     await _publish_admin_commands(application)
+    await _publish_menu_button(application)
     logger.info("Bot initialised")
+
+
+async def _publish_menu_button(application: Application) -> None:
+    """Put "Open Tedor" beside the message box, for everybody.
+
+    Done at start-up rather than by hand in BotFather, so a new address cannot
+    leave the old one behind the button. Without a URL the button is left as is.
+    """
+    button = menu_button()
+    if button is None:
+        return
+    try:
+        await application.bot.set_chat_menu_button(menu_button=button)
+    except TelegramError:
+        logger.warning("Could not set the Mini App menu button")
 
 
 async def _publish_admin_commands(application: Application) -> None:

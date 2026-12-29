@@ -10,18 +10,27 @@ Both processes are independently runnable:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import signal
 import sys
+from typing import Any
 
 from app.api.server import create_app
 from app.bot import run_bot
 from app.config import settings
 from app.logging_config import configure_logging
+from app.services import channel_database, telegram_client
 
 logger = logging.getLogger(__name__)
 
 
+#: The running server, so shutdown can ask it to finish open requests.
+_server: Any = None
+
+
 async def _serve_api() -> None:
+    global _server
     import uvicorn
 
     config = uvicorn.Config(
@@ -31,7 +40,19 @@ async def _serve_api() -> None:
         log_level=settings.log_level.lower(),
         access_log=True,
     )
-    server = uvicorn.Server(config)
+
+    class Server(uvicorn.Server):
+        """Leaves Ctrl+C and SIGTERM to :func:`amain`.
+
+        uvicorn re-raises the signal once it has stopped, which would end the
+        process before the last database save.
+        """
+
+        @contextlib.contextmanager
+        def capture_signals(self):
+            yield
+
+    server = _server = Server(config)
     logger.info("Starting REST API on %s:%s", settings.api_host, settings.api_port)
     await server.serve()
 
@@ -110,20 +131,46 @@ async def _serve_api_forever() -> None:
 async def amain() -> None:
     configure_logging()
     logger.info("Booting Tedor Tutors system")
+
+    # Everything below reads the database, so it has to be back first. This
+    # raises when the channel is unreachable: not starting is recoverable,
+    # starting empty and saving over the real data is not.
+    store = await channel_database.start(telegram_client.get_bot())
+    save_task = asyncio.create_task(store.run(), name="save") if store else None
+
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):  # Windows
+            loop.add_signal_handler(signum, stopping.set)
+
     bot_task = asyncio.create_task(_run_bot(), name="bot")
     api_task = asyncio.create_task(_serve_api_forever(), name="api")
     try:
-        # Neither supervisor is expected to return, so this only unblocks on
-        # cancellation (Ctrl+C / shutdown). Should one ever give up, the other
-        # is cancelled rather than left orphaned in a dying loop.
-        await asyncio.gather(bot_task, api_task)
+        # Neither supervisor is expected to return, so this only unblocks when
+        # asked to stop. Should one ever give up, the other is cancelled rather
+        # than left orphaned in a dying loop.
+        await asyncio.wait(
+            {bot_task, api_task, asyncio.create_task(stopping.wait())},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
     except asyncio.CancelledError:  # pragma: no cover - shutdown path
         raise
     finally:
-        for task in (bot_task, api_task):
+        if _server is not None and not api_task.done():
+            _server.should_exit = True
+            # Requests already being answered may still write; let them.
+            for _ in range(50):
+                if not _server.started or _server.lifespan.shutdown_event.is_set():
+                    break
+                await asyncio.sleep(0.1)
+        tasks = [task for task in (bot_task, api_task, save_task) if task is not None]
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(bot_task, api_task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
+        # Last, once nothing can write any more.
+        await channel_database.stop()
 
 
 def main() -> int:

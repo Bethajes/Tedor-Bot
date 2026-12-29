@@ -16,6 +16,7 @@ BTN_WEBSITE = "🌐 Visit Website"
 #: Mini App entry points (Requirements 1.1, 1.2). Both are WebApp buttons: they
 #: open the Mini App inside Telegram, where the validated Init Data is attached
 #: to every request it makes.
+BTN_OPEN_APP = "🚀 Open the Tedor app"
 BTN_TUTOR_APPLICATION_APP = "📝 Complete Tutor Application"
 BTN_REQUEST_TUTOR_APP = "👨‍👩‍👧 Request a Tutor"
 
@@ -55,7 +56,24 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     ]
     if mini_app_row:
         rows.insert(len(rows) - 1, mini_app_row)
+    open_app = web_app_button(BTN_OPEN_APP, "home")
+    if open_app is not None:
+        rows.insert(0, [open_app])
     return InlineKeyboardMarkup(rows)
+
+
+def open_app_keyboard() -> InlineKeyboardMarkup | None:
+    """Shortcuts into the Mini App, or ``None`` when it is not configured."""
+    choices = [
+        (BTN_OPEN_APP, "home"),
+        (BTN_FIND_TUTOR, "tutors"),
+        ("💼 Tutoring jobs", "jobs"),
+        ("👤 My account", "me"),
+    ]
+    buttons = [web_app_button(text, screen) for text, screen in choices]
+    if any(button is None for button in buttons):
+        return None
+    return InlineKeyboardMarkup([[button] for button in buttons])
 
 
 def help_keyboard() -> InlineKeyboardMarkup:

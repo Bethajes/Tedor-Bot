@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import Header, HTTPException, status
 
-from app.api.miniapp.auth import AuthError, validate_init_data
+from app.api.miniapp.auth import AuthError, user_from_web_token, validate_init_data
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -67,6 +67,7 @@ def require_api_secret_or_telegram_user(
     x_telegram_init_data: Annotated[
         str | None, Header(alias="X-Telegram-Init-Data")
     ] = None,
+    x_telegram_token: Annotated[str | None, Header(alias="X-Telegram-Token")] = None,
 ) -> bool:
     """Accept either the API secret or a signed Mini App Init Data.
 
@@ -79,6 +80,10 @@ def require_api_secret_or_telegram_user(
     if verify_api_secret(x_api_secret):
         return True
     if verify_telegram_init_data(x_telegram_init_data) is not None:
+        return True
+    # Someone signed in from an ordinary browser is as identified as someone in
+    # Telegram; without this, area search never worked on the website.
+    if x_telegram_token and user_from_web_token(x_telegram_token) is not None:
         return True
     logger.warning("Rejected location request without a valid credential")
     raise _UNAUTHORIZED
